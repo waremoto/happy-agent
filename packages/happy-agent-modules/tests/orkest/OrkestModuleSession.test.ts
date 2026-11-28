@@ -274,10 +274,10 @@ describe("Orkest project session on Happy (GHO-196)", () => {
         const task = await openTask(runtime, father);
 
         const config = await runtime.system.config(dbCtx(runtime), derivedId("a", RUN));
-        // The composer keeps the session's mode, but no drafted text: the person's first message is theirs.
+        // Project chat opens in Auto without drafting the person's first message.
         expect(config?.metadata?.["draft"]).toMatchObject({
             text: "",
-            permissionMode: "workspace_write",
+            permissionMode: "auto",
         });
         await expect
             .poll(
@@ -537,7 +537,10 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
 
     // GHO-207.2.3 — a project's committed harness mode answers the owner's in-path native questions.
     it("turns on the project's committed harness mode for its owner, and only for in-path local actions", async () => {
-        const repo = await committedRepo({ ".orkest/harness-mode.json": '{"schema":1,"enabled":true,"owners":["ghostshell:syn-person"]}\n' });
+        const repo = await committedRepo({
+            ".orkest/harness-mode.json":
+                '{"schema":1,"enabled":true,"owners":["ghostshell:syn-person"]}\n',
+        });
         const father = await fakeFather({ ...SCOPE, repoPath: repo });
         const dashboard = await fakeDashboard();
         const { runtime, provider } = await happy(father.url, dashboard.url, [textTurn("Ready.")]);
@@ -546,7 +549,9 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
         await expect.poll(() => requests(provider).length, { timeout: 20_000 }).toBeGreaterThan(0);
         const instructions = provider.sessions[0]!.options.instructions;
         expect(instructions).toContain("with the project's harness mode on");
-        expect(instructions).not.toContain("Never write, delete or run commands that change files there");
+        expect(instructions).not.toContain(
+            "Never write, delete or run commands that change files there",
+        );
 
         const ctx = dbCtx(runtime);
         const agent = derivedId("a", RUN);
@@ -554,17 +559,40 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
             runtime.modules.userInput.askForNativeToolPermission(
                 ctx,
                 agent,
-                { provider: "claude", providerTitle: "Claude Code", action, input, inputDigest: "sha256:" + "0".repeat(64) },
+                {
+                    provider: "claude",
+                    providerTitle: "Claude Code",
+                    action,
+                    input,
+                    inputDigest: "sha256:" + "0".repeat(64),
+                },
                 signal,
             );
-        expect(await ask(`Write: ${join(repo, "notes.txt")}`, { file_path: join(repo, "notes.txt") }, new AbortController().signal)).toBe(true);
-        expect(await ask("Bash: git add notes.txt && git commit -m n", { command: "git add notes.txt && git commit -m n" }, new AbortController().signal)).toBe(true);
+        expect(
+            await ask(
+                `Write: ${join(repo, "notes.txt")}`,
+                { file_path: join(repo, "notes.txt") },
+                new AbortController().signal,
+            ),
+        ).toBe(true);
+        expect(
+            await ask(
+                "Bash: git add notes.txt && git commit -m n",
+                { command: "git add notes.txt && git commit -m n" },
+                new AbortController().signal,
+            ),
+        ).toBe(true);
         expect(await runtime.modules.userInput.list(ctx, agent, {})).toEqual([]);
         // A push still reaches the person.
         const stop = new AbortController();
         const push = ask("Bash: git push", { command: "git push" }, stop.signal);
         await expect
-            .poll(async () => (await runtime.modules.userInput.list(ctx, agent, { status: "pending" })).length, { timeout: 10_000 })
+            .poll(
+                async () =>
+                    (await runtime.modules.userInput.list(ctx, agent, { status: "pending" }))
+                        .length,
+                { timeout: 10_000 },
+            )
             .toBe(1);
         stop.abort();
         expect(await push).toBe(false);
@@ -573,8 +601,17 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
     it("keeps harness mode off for an uncommitted file, another owner, or a read-only session", async () => {
         const cases = [
             { files: {}, loose: '{"schema":1,"enabled":true}', extra: {} },
-            { files: { ".orkest/harness-mode.json": '{"schema":1,"enabled":true,"owners":["ghostshell:someone-else"]}' }, extra: {} },
-            { files: { ".orkest/harness-mode.json": '{"schema":1,"enabled":true}' }, extra: { permissionMode: "read_only" } },
+            {
+                files: {
+                    ".orkest/harness-mode.json":
+                        '{"schema":1,"enabled":true,"owners":["ghostshell:someone-else"]}',
+                },
+                extra: {},
+            },
+            {
+                files: { ".orkest/harness-mode.json": '{"schema":1,"enabled":true}' },
+                extra: { permissionMode: "read_only" },
+            },
         ];
         for (const c of cases) {
             const repo = await committedRepo(c.files);
@@ -584,20 +621,40 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
             }
             const father = await fakeFather({ ...SCOPE, repoPath: repo }, c.extra);
             const dashboard = await fakeDashboard();
-            const { runtime, provider } = await happy(father.url, dashboard.url, [textTurn("Ready.")]);
+            const { runtime, provider } = await happy(father.url, dashboard.url, [
+                textTurn("Ready."),
+            ]);
             await openTask(runtime, father);
             await say(runtime, "Hello.", "m1");
-            await expect.poll(() => requests(provider).length, { timeout: 20_000 }).toBeGreaterThan(0);
+            await expect
+                .poll(() => requests(provider).length, { timeout: 20_000 })
+                .toBeGreaterThan(0);
             expect(provider.sessions[0]!.options.instructions).not.toContain("harness mode on");
             const stop = new AbortController();
             const write = runtime.modules.userInput.askForNativeToolPermission(
                 dbCtx(runtime),
                 derivedId("a", RUN),
-                { provider: "claude", providerTitle: "Claude Code", action: "Write: notes.txt", input: { file_path: join(repo, "notes.txt") }, inputDigest: "sha256:" + "0".repeat(64) },
+                {
+                    provider: "claude",
+                    providerTitle: "Claude Code",
+                    action: "Write: notes.txt",
+                    input: { file_path: join(repo, "notes.txt") },
+                    inputDigest: "sha256:" + "0".repeat(64),
+                },
                 stop.signal,
             );
             await expect
-                .poll(async () => (await runtime.modules.userInput.list(dbCtx(runtime), derivedId("a", RUN), { status: "pending" })).length, { timeout: 10_000 })
+                .poll(
+                    async () =>
+                        (
+                            await runtime.modules.userInput.list(
+                                dbCtx(runtime),
+                                derivedId("a", RUN),
+                                { status: "pending" },
+                            )
+                        ).length,
+                    { timeout: 10_000 },
+                )
                 .toBe(1);
             stop.abort();
             expect(await write).toBe(false);
@@ -615,7 +672,9 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
                 brief: "The brief.",
             },
         );
-        const { runtime, provider } = await happy(father.url, "http://127.0.0.1:9", [textTurn("On it.")]);
+        const { runtime, provider } = await happy(father.url, "http://127.0.0.1:9", [
+            textTurn("On it."),
+        ]);
         await openTask(runtime, father);
         const config = await runtime.system.config(dbCtx(runtime), derivedId("a", RUN));
         expect(config?.environment?.workingDirectory).toBe(repo);
@@ -654,7 +713,11 @@ async function committedRepo(files: Record<string, string>): Promise<string> {
         await writeFile(join(repo, name), text);
     }
     const git = (...args: string[]) =>
-        execFileSync("git", ["-C", repo, "-c", "user.name=syn", "-c", "user.email=syn@example.invalid", ...args], { stdio: "ignore" });
+        execFileSync(
+            "git",
+            ["-C", repo, "-c", "user.name=syn", "-c", "user.email=syn@example.invalid", ...args],
+            { stdio: "ignore" },
+        );
     git("init", "-q", "-b", "main");
     git("add", "-A");
     git("commit", "-q", "-m", "synthetic");

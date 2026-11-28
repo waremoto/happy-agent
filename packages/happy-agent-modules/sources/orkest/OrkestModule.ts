@@ -569,12 +569,16 @@ export class OrkestModule implements AgentModule {
         if (session.intentId === null) return;
         const modelId = HARNESS_MODELS[session.harness];
         if (modelId === undefined) return;
+        // The composer mode is independent of the admitted grant used by project tools.
         const mode: MessageMode = {
             providerId: session.harness,
             modelId,
             effort: "medium",
             serviceTier: null,
-            permissionMode: session.permissionMode,
+            permissionMode:
+                session.scope?.kind === "project" && session.permissionMode === "workspace_write"
+                    ? "auto"
+                    : session.permissionMode,
         };
         // GHO-204 (D-33): a session of a project opens at the project's path: its repository when Father names one
         // that exists on this host, else an empty folder inside the task's own. A row with no project opens as before.
@@ -640,7 +644,7 @@ export class OrkestModule implements AgentModule {
             // GHO-207.6.2 — a session opens on its harness's own provider; the chat may move it to another lane.
             lane: session.harness,
             modelId,
-            permissionMode: session.permissionMode,
+            permissionMode: mode.permissionMode,
         });
     }
 
