@@ -74,6 +74,8 @@ async function fakeAgency(
         ...extra,
     };
     let intent: "pending" | "acknowledged" = "pending";
+    /** The lease ran out while the run stayed running under this worker (Father's "lease expired"). */
+    const lease = { expired: false };
     const read = async (request: IncomingMessage) => {
         let text = "";
         for await (const chunk of request) text += chunk;
@@ -157,6 +159,7 @@ async function fakeAgency(
             return send(200, { status: "Ok" });
         }
         if (path === `/internal/agency/runs/${RUN}/claim`) {
+            lease.expired = false;
             run.state = "running";
             run.fence += 1;
             return send(200, {
@@ -173,6 +176,7 @@ async function fakeAgency(
                 : send(409, { status: "StaleFence" });
         }
         if (path === `/internal/agency/runs/${RUN}/heartbeat`) {
+            if (lease.expired) return send(409, { status: "StaleFence", reason: "lease expired" });
             if (heartbeatStatus !== 200) run.state = "proposed";
             return send(heartbeatStatus, { status: "Ok" });
         }
@@ -197,6 +201,7 @@ async function fakeAgency(
         url: `http://127.0.0.1:${address.port}`,
         calls,
         run,
+        lease,
         paths: () => calls.map((call) => call.path),
     };
 }
@@ -208,8 +213,9 @@ async function happy(
     attendedOnly: boolean,
     withWorkerToken = false,
     scriptedProvider = new ScriptedProvider([]),
+    existingHome?: string,
 ): Promise<HappyAgentRuntime> {
-    const home = await mkdtemp(join(inject("orkestFixtureRoot"), "owner-"));
+    const home = existingHome ?? (await mkdtemp(join(inject("orkestFixtureRoot"), "owner-")));
     const tokenFile = join(home, "orkest.token");
     await writeFile(tokenFile, TOKEN);
     const workerTokenFile = join(home, "orkest-worker.token");
@@ -375,6 +381,82 @@ describe("Orkest attended owner", () => {
         expect((await runtime.modules.tasks.get(dbCtx(runtime), taskId))?.status).toBe("archived");
         expect(runtime.modules.orkest.status.sessions).toBe(0);
     }, 60_000);
+
+    it("keeps a session's task open through a failed turn and an expired lease while its run is still this worker's", async () => {
+        const provider = new ScriptedProvider([
+            () =>
+                (async function* () {
+                    yield* [];
+                    throw new Error("API Error: Request rejected (429)");
+                })(),
+        ]);
+        const agency = await fakeAgency();
+        const runtime = await happy(agency.url, true, false, provider);
+        const taskId = derivedId("t", RUN);
+        const agentId = derivedId("a", RUN);
+        await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("running");
+
+        // The person's turn fails at the provider (a lane cap): an error, not an end.
+        await runtime.system.send(dbCtx(runtime), agentId, {
+            role: "user",
+            content: [{ type: "text", text: "Summarize the project." }],
+        });
+        await expect
+            .poll(() => provider.sessions.flatMap((s) => s.requests).length, { timeout: 10_000 })
+            .toBe(1);
+        await delay(500);
+        expect((await runtime.modules.tasks.get(dbCtx(runtime), taskId))?.status).toBe("active");
+
+        // The lease ran out (the owner was stalled), but Father still lists the run under this worker.
+        agency.lease.expired = true;
+        vi.setSystemTime(Date.now() + 31_000);
+        await expect
+            .poll(() => agency.calls.filter((c) => c.path.endsWith("/claim")).length, {
+                timeout: 10_000,
+            })
+            .toBe(2);
+        expect(agency.run.fence).toBe(2);
+        expect((await runtime.modules.tasks.get(dbCtx(runtime), taskId))?.status).toBe("active");
+        expect(runtime.modules.orkest.status.sessions).toBe(1);
+    }, 60_000);
+
+    it("archives the task when the lease is lost and the run is no longer this worker's", async () => {
+        const agency = await fakeAgency(false, {}, [], 0, 409);
+        const runtime = await happy(agency.url, true);
+        const taskId = derivedId("t", RUN);
+        await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("running");
+        vi.setSystemTime(Date.now() + 31_000);
+        await expect
+            .poll(async () => (await runtime.modules.tasks.get(dbCtx(runtime), taskId))?.status, {
+                timeout: 10_000,
+            })
+            .toBe("archived");
+        expect(runtime.modules.orkest.status.sessions).toBe(0);
+        expect(agency.calls.filter((c) => c.path.endsWith("/claim"))).toHaveLength(1);
+    }, 60_000);
+
+    it("reopens a running session's archived task when a restarted worker reclaims it", async () => {
+        const agency = await fakeAgency();
+        const home = await mkdtemp(join(inject("orkestFixtureRoot"), "owner-"));
+        const first = await happy(agency.url, true, false, new ScriptedProvider([]), home);
+        const taskId = derivedId("t", RUN);
+        await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("running");
+        const task = await first.modules.tasks.get(dbCtx(first), taskId);
+        await first.modules.tasks.archive(dbCtx(first), taskId, task!.version);
+        await first.modules.orkest.close();
+        await first.close();
+
+        const second = await happy(agency.url, true, false, new ScriptedProvider([]), home);
+        await expect.poll(() => agency.run.fence, { timeout: 20_000 }).toBe(2);
+        await expect
+            .poll(async () => (await second.modules.tasks.get(dbCtx(second), taskId))?.status, {
+                timeout: 10_000,
+            })
+            .toBe("active");
+        const config = await second.system.config(dbCtx(second), derivedId("a", RUN));
+        expect(config?.metadata?.["archivedAt"] ?? null).toBeNull();
+        expect(second.modules.orkest.status.sessions).toBe(1);
+    }, 90_000);
 
     it("refuses to own Orkest runs on an installation that may start work by itself", async () => {
         const agency = await fakeAgency();

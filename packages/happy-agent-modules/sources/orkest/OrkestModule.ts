@@ -142,6 +142,13 @@ export class OrkestModule implements AgentModule {
     readonly #tasks: TasksModule;
     readonly #open = new Map<string, OpenSession>();
     /**
+     * Sessions whose heartbeat was refused, by run id, waiting on the active feed's verdict. A refused heartbeat is
+     * also what an expired lease answers, and Father keeps such a run running under this worker for it to reclaim;
+     * so the task is archived only once the feed no longer lists the run (ended, revoked or taken), never on the
+     * refusal itself.
+     */
+    readonly #lost = new Map<string, { readonly taskId: string; readonly agentId: string }>();
+    /**
      * GHO-204 — the repository guard of each agent that starts in a project's repository, by agent id. It is set
      * before the task exists, so no tool call of the agent can run before the guard does.
      */
@@ -428,14 +435,25 @@ export class OrkestModule implements AgentModule {
     }
 
     async #tick(ctx: Context, agency: OrkestAgencyClient, workerId: string): Promise<void> {
-        // Sessions this worker already owns, including after its own restart.
-        for (const session of await agency.active(workerId)) {
+        // Sessions this worker already owns, including after its own restart or an expired lease.
+        const active = await agency.active(workerId);
+        for (const session of active) {
             const open =
                 this.#open.get(session.runId) ??
                 (await this.#resume(agency, session, workerId, ctx));
             if (open === undefined) continue;
+            this.#lost.delete(session.runId);
             if (session.endRequestedAt !== null)
                 await this.#finish(ctx, agency, open, "ended by a person");
+        }
+        // A lost session the feed no longer lists has ended, was revoked or went to another worker: close its task.
+        const listed = new Set(active.map((session) => session.runId));
+        for (const [runId, lost] of this.#lost) {
+            if (listed.has(runId)) continue;
+            await this.#archive(ctx, lost.taskId);
+            this.#lost.delete(runId);
+            if (![...this.#open.values()].some((open) => open.agentId === lost.agentId))
+                this.#unguard(lost.agentId);
         }
         for (const session of await agency.pending())
             await this.#start(ctx, agency, session, workerId);
@@ -524,8 +542,8 @@ export class OrkestModule implements AgentModule {
                     if (open.project?.scope.kind === "project") await this.#deliverNotes(ctx, open);
                 }
             }
-            // Revoked, superseded or gone: this process no longer owns the run.
-            else if (result.final) await this.#drop(ctx, open);
+            // Refused: this fence no longer counts. The active feed says whether the run is still ours to reclaim.
+            else if (result.final) this.#lose(open);
         }
     }
 
@@ -687,15 +705,17 @@ export class OrkestModule implements AgentModule {
         agency: OrkestAgencyClient,
         session: AttendedSession,
         workerId: string,
-        ctx?: Context,
+        ctx: Context,
     ): Promise<OpenSession | undefined> {
         if (session.ownerJobRef === null) return undefined;
         // A new attempt with a higher fence: the previous process's fence stops counting.
         const lease = await agency.claim(session.runId, workerId, LEASE_SECONDS);
         if (lease === undefined) return undefined;
+        // Father still runs the session, so its chat must be writable again (an archive from a lost lease, a crash).
+        if (session.endRequestedAt === null) await this.#reopen(ctx, session.ownerJobRef);
         let project: ProjectSessionState | undefined;
         const placement = await placementFor(sessionRepoPath(session), isDirectory);
-        if (isProjectSession(session) && ctx !== undefined) {
+        if (isProjectSession(session)) {
             const task = await this.#tasks.get(ctx, session.ownerJobRef);
             if (task !== undefined)
                 project = projectSessionState(session, task.path, placement.repoPath);
@@ -769,10 +789,20 @@ export class OrkestModule implements AgentModule {
         this.#unguard(open.agentId);
     }
 
-    async #drop(ctx: Context, open: OpenSession): Promise<void> {
-        await this.#archive(ctx, open.taskId);
+    /**
+     * Stop counting a session whose heartbeat was refused. Its task stays open and its repository guard stays on:
+     * the next tick either reclaims the run (an expired lease, still this worker's) or archives the task.
+     */
+    #lose(open: OpenSession): void {
         this.#open.delete(open.runId);
-        this.#unguard(open.agentId);
+        this.#lost.set(open.runId, { taskId: open.taskId, agentId: open.agentId });
+    }
+
+    /** A reclaimed session's task must be usable: reopen it when it was archived while its run kept running. */
+    async #reopen(ctx: Context, taskId: string): Promise<void> {
+        const task = await this.#tasks.get(ctx, taskId);
+        if (task === undefined || task.status !== "archived") return;
+        await this.#tasks.unarchive(ctx, taskId, task.version);
     }
 
     async #archive(ctx: Context, taskId: string): Promise<void> {

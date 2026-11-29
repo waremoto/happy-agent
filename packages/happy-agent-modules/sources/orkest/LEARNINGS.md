@@ -22,6 +22,18 @@ After a daemon restart the module asks Orkest for the runs this worker owns and 
 The claim bumps the fence, so a heartbeat from the previous process can no longer count. Nothing
 about Orkest sessions is stored in Happy's database beyond the tasks themselves.
 
+## A refused heartbeat is not an end: the active feed decides
+
+Father answers an expired lease with the same 409 as a revoked or superseded run, and it keeps an
+expired run `running` under the same worker so that worker can reclaim it. The owner used to archive
+the task on any refused heartbeat, so a stalled tick (lab1, 2026-11-28: a project chat right after a
+`429` lane-cap turn) archived a live chat, reclaimed the run six seconds later, and left the person
+an archived, read-only conversation. Now a refused heartbeat only stops counting the session; the
+next tick's active feed decides. Listed again, it is reclaimed and its task reopened if archived;
+no longer listed (ended, revoked, another worker), its task is archived. A failed turn never
+touches the task: archiving follows only an end request, a cancel before open, or a run the feed
+dropped.
+
 ## Settings come from the environment, not happy.toml
 
 `ORKEST_AGENCY_URL`, `ORKEST_AGENCY_TOKEN_FILE`, `ORKEST_WORKER_ID` and the optional
