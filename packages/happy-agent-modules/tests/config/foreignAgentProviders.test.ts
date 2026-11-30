@@ -13,6 +13,7 @@ import {
     foreignAgentStart,
 } from "../../sources/config/impl/createForeignAgentProvider.js";
 import { parseAntigravityUsage } from "../../sources/config/impl/harnessUsage.js";
+import type { UserInputModule } from "../../sources/userInput/index.js";
 import { testConfigRootedAt } from "../support/configModule.js";
 
 const roots: string[] = [];
@@ -70,6 +71,43 @@ it.each(["claude", "codex"])(
         expect(acp.options.environment(ctx).permissionMode).toBe("workspace_write");
     },
 );
+
+it("gives a Codex turn whose native writes are refused the read-only sandbox, in Auto and Full access", async () => {
+    const directory = await root();
+    const config = await testConfigRootedAt(
+        directory,
+        `[providers.codex]
+type = "codex"
+[harnesses.codex_cli]
+providers = ["codex"]
+`,
+    );
+    const route = foreignAgentRoutes(config.configuration).find(
+        (r) => r.provider.type === "codex",
+    )!;
+    let guarded = true;
+    const userInput = {
+        refusesNativeTools: () => guarded,
+        nativeToolRefusal: () => undefined,
+    } as unknown as UserInputModule;
+    const acp = createForeignAgentProvider(route, directory, () => userInput);
+    const environment = (permissionMode: "auto" | "full_access") =>
+        acp.options.environment(
+            withAgentConfig(
+                withAgentContext(createRootContext(), {
+                    id: "codex-agent",
+                    provider: "codex",
+                    model: "model",
+                    permissionMode,
+                }),
+                { modules: { compute: { cwd: directory } } },
+            ),
+        );
+    expect(environment("auto")).toEqual({ cwd: directory, permissionMode: "read_only" });
+    expect(environment("full_access").permissionMode).toBe("read_only");
+    guarded = false;
+    expect(environment("auto").permissionMode).toBe("auto");
+});
 
 async function root(): Promise<string> {
     const directory = await mkdtemp(join(tmpdir(), "harnesses-"));

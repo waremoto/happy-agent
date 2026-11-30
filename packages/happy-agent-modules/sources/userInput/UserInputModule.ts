@@ -320,6 +320,10 @@ export class UserInputModule implements AgentModule {
         else this.#nativeToolRefusals.set(agentId, refusal);
     }
 
+    refusesNativeTools(agentId: string): boolean {
+        return this.#nativeToolRefusals.has(agentId);
+    }
+
     nativeToolRefusal(
         agentId: string,
         call: { readonly tool: string; readonly input: unknown; readonly cwd: string },

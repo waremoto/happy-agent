@@ -239,11 +239,25 @@ function foreignAgentTurnEnvironment(
     if (typeof compute?.["cwd"] === "string" && compute["cwd"].length > 0) {
         const askPerson = foreignAgentAskPerson(ctx, route, userInput);
         const id = agentId(ctx);
+        const mode = agentPermissionMode(ctx);
+        // Codex cannot ask about a single call before it runs, so a guarded Codex turn gets the read-only sandbox.
+        // Happy's own tools still reach the agent over the bridge, which the sandbox does not limit.
+        if (
+            route.provider.type === "codex" &&
+            (mode === "auto" || mode === "full_access") &&
+            id !== undefined &&
+            userInput?.refusesNativeTools(id) === true
+        ) {
+            return {
+                cwd: attendedRepoPath?.(id) ?? compute["cwd"],
+                permissionMode: "read_only",
+            };
+        }
         return {
             // Resumed tasks retain the compute directory from when they were created.
             // Use the current owner feed's verified placement for their native harness.
             cwd: attendedRepoPath?.(agentId(ctx) ?? "") ?? compute["cwd"],
-            permissionMode: agentPermissionMode(ctx),
+            permissionMode: mode,
             ...(askPerson === undefined ? {} : { askPerson }),
             ...(id === undefined || userInput === undefined
                 ? {}

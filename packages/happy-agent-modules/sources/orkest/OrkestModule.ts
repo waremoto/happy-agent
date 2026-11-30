@@ -111,7 +111,7 @@ function ticketSessionState(session: AttendedSession, repoPath: string | null): 
 }
 
 const TICKET_WRITE_REFUSAL =
-    "This is the project's repository: read it freely, but never write it. A ticket chat proposes a change with propose_change; a checker changes nothing.";
+    "This chat reads the project's repository and never writes it. A ticket chat proposes a change with propose_change; a checker changes nothing.";
 
 /** Where an agent that starts in a project's repository may not write (`cwd` is where its relative paths resolve). */
 interface RepoGuard {
@@ -213,10 +213,10 @@ export class OrkestModule implements AgentModule {
             this.#userInput?.setNativeToolPolicy(agentId, undefined);
             this.#repoGuards.set(agentId, { repoPath, cwd: repoPath });
         }
-        // A ticket's or checker's native tools are held to the guard in Auto too, where nothing asks the person.
+        // A ticket's, checker's or read-only project chat's native tools are held to the guard in Auto too, where nothing asks the person.
         this.#userInput?.setNativeToolRefusal(
             agentId,
-            applies || isProjectSession(session)
+            applies || (isProjectSession(session) && session.permissionMode === "workspace_write")
                 ? undefined
                 : (call) =>
                       repoWriteRefusal({
