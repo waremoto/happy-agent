@@ -147,7 +147,7 @@ async function orchestratorTool(
                 typeof body.refusedByAdmission === "string"
                     ? ` Orkest's admission refused starting it now (${body.refusedByAdmission}), so it waits for the person instead.`
                     : "";
-            return `Asked the person: "${String(body.sentence ?? "")}". It waits on their card; nothing happens until they answer, and you cannot answer it.${refused} Tell them it is waiting.`;
+            return `Asked the person: "${String(body.sentence ?? "")}". It waits on their card; nothing happens until they answer, and you cannot answer it.${refused} Tell them it is waiting now; before you say so again later, call list_requests, because they may have answered it.`;
         }
     }
     return clip(JSON.stringify(answer.body));

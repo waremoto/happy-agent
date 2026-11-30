@@ -51,6 +51,7 @@ import {
 } from "./impl/projectSessionOpen.js";
 import { projectSessionPreamble } from "./impl/projectSessionPreamble.js";
 import { MAIN_DOC_SEEN_KEY, mainDocTurn, type MainDocSeen } from "./impl/projectSessionMainDoc.js";
+import { PENDING_SEEN_KEY, pendingTurn } from "./impl/projectSessionPending.js";
 import { projectSessionTools } from "./impl/projectSessionTools.js";
 import { ticketCandidateTools, verifyCandidateTools } from "./impl/candidateTools.js";
 import { proposalTurn } from "./impl/proposalTurn.js";
@@ -270,7 +271,21 @@ export class OrkestModule implements AgentModule {
                 const call = this.#sessionCall(session);
                 if (call === undefined) return undefined;
                 const opened = session.project.focus;
-                const note = await mainDocTurn({
+                // GHO-213: the main chat is told what waits on the person now, when it changed. Read beside the main doc.
+                const waits =
+                    session.project.scope.kind === "project"
+                        ? pendingTurn({
+                              tool: (name, c, args) =>
+                                  new OrkestSessionClient(seam).tool(name, c, args),
+                              call,
+                              read: async () => {
+                                  const v = await scope.kv.read(ctx, PENDING_SEEN_KEY);
+                                  return typeof v === "string" ? v : undefined;
+                              },
+                              write: (text) => scope.kv.write(ctx, PENDING_SEEN_KEY, text),
+                          })
+                        : Promise.resolve(null);
+                const doc = mainDocTurn({
                     tool: (name, c, args) => new OrkestSessionClient(seam).tool(name, c, args),
                     call,
                     read: async () => {
@@ -283,15 +298,21 @@ export class OrkestModule implements AgentModule {
                     },
                     write: (seen) => scope.kv.write(ctx, MAIN_DOC_SEEN_KEY, seen),
                 });
-                if (note === null) return undefined;
-                return [
-                    {
-                        type: "steer",
-                        id: `orkest-main-doc-${randomUUID()}`,
-                        message: { role: "system", content: [{ type: "text", text: note }] },
-                        metadata: { hideFromUser: true },
+                const [note, pending] = await Promise.all([doc, waits]);
+                const steer = (id: string, text: string) => ({
+                    type: "steer" as const,
+                    id: `${id}-${randomUUID()}`,
+                    message: {
+                        role: "system" as const,
+                        content: [{ type: "text" as const, text }],
                     },
+                    metadata: { hideFromUser: true },
+                });
+                const steers = [
+                    ...(note === null ? [] : [steer("orkest-main-doc", note)]),
+                    ...(pending === null ? [] : [steer("orkest-pending", pending)]),
                 ];
+                return steers.length === 0 ? undefined : steers;
             },
             // GHO-204 (D-33): a session that starts in the project's repository reads there and never writes there,
             // even in workspace_write; only the task's doc folder is writable.

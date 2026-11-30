@@ -140,6 +140,7 @@ describe("the orchestrator tools", () => {
             },
         ]);
         expect(text).toMatch(/waits on their card/);
+        expect(text).toMatch(/before you say so again later, call list_requests/);
         expect(text).toMatch(/cannot answer it/);
     });
 

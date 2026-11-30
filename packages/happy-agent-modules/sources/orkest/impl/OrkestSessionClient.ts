@@ -63,6 +63,8 @@ export const ORKEST_SESSION_TOOLS = [
     "stop_run",
     "list_children",
     "list_requests",
+    // GHO-213: what waits on the person, asked before every project turn (an older dashboard answers 404).
+    "pending",
     "read_notes",
     "ack_notes",
     "reconcile_roadmap",
