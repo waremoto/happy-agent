@@ -649,7 +649,11 @@ export class OrkestModule implements AgentModule {
             id: derivedId("t", session.runId),
             workspaceId: derivedId("w", session.runId),
             agentId: derivedId("a", session.runId),
-            name: taskNameFor(session.title, session.projectTitle),
+            // A checker's chat is on the same ticket as the chat it checks; its name tells them apart.
+            name: taskNameFor(
+                session.verify ? `Check ${session.title}` : session.title,
+                session.projectTitle,
+            ),
             mode,
             ...(projectId === undefined
                 ? {}

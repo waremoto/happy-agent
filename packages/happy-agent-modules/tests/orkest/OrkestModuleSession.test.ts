@@ -697,7 +697,8 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
                 { projectId: PROJECT, workLabel: "SYN-9", permissionMode: "read_only", ...extra },
             );
             const { runtime } = await happy(father.url, "http://127.0.0.1:9");
-            await openTask(runtime, father);
+            const task = await openTask(runtime, father);
+            expect(task.name.startsWith("Check ")).toBe("verify" in extra);
             const agent = derivedId("a", RUN);
             const config = await runtime.system.config(dbCtx(runtime), agent);
             expect(config?.metadata?.["draft"]).toMatchObject({ permissionMode: "auto" });
