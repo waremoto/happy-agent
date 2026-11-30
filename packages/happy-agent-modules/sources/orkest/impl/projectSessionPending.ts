@@ -30,14 +30,18 @@ export interface PendingTurnDeps {
     readonly write: (text: string) => Promise<void>;
 }
 
+/** A cut list must not read as a whole one. */
+const clip = (t: string) =>
+    t.length > MAX_TEXT
+        ? `${t.slice(0, MAX_TEXT)}\n- This list is cut here and not complete: call list_requests for the rest.`
+        : t;
+
 /** The block for this turn; null when there is none to give (an older dashboard, a doc session). */
 export function pendingTextOf(answer: OrkestSessionAnswer | null): string | null {
     if (answer === null) return PENDING_NOT_READ;
     if (!answer.ok) return NONE.includes(answer.error) ? null : PENDING_NOT_READ;
     const text = ((answer.body ?? {}) as { text?: unknown }).text;
-    return typeof text === "string" && text.trim()
-        ? text.trim().slice(0, MAX_TEXT)
-        : PENDING_NOT_READ;
+    return typeof text === "string" && text.trim() ? clip(text.trim()) : PENDING_NOT_READ;
 }
 
 /** One turn's check: the note to steer, or null when the agent already has it. Never blocks the turn. */

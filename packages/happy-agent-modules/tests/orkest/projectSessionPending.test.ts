@@ -63,6 +63,7 @@ describe("what waits on the person before a turn", () => {
     it("an empty body is not read; an older dashboard and a doc session add nothing", () => {
         expect(pendingTextOf(ok(undefined))).toBe(PENDING_NOT_READ);
         expect(pendingTextOf(ok("  "))).toBe(PENDING_NOT_READ);
+        expect(pendingTextOf(ok("x".repeat(20_000)))).toMatch(/cut here and not complete/);
         expect(pendingTextOf(no(404, "ORKEST_SESSION_UNKNOWN_TOOL"))).toBeNull();
         expect(pendingTextOf(no(403, "ORKEST_SESSION_NOT_PROJECT"))).toBeNull();
         expect(PENDING_NOT_READ).toMatch(/do not say that nothing is/);
