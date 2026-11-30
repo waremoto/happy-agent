@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
     query,
+    type HookInput,
+    type HookJSONOutput,
     type ModelInfo,
     type PermissionMode,
     type Query,
@@ -16,6 +18,8 @@ import type {
     AcpConnect,
     AcpConnection,
 } from "@/protocol/acp/AcpConnection.js";
+import { ACP_TOOL_REFUSAL_METHOD } from "@/protocol/acp/AcpProvider.js";
+import { ACP_BRIDGE_NAME } from "@/protocol/acp/impl/acpResponseEvents.js";
 import { processTreeGroups, terminateProcessTree } from "@/protocol/acp/impl/processTree.js";
 import { CLAUDE_SDK_PRIVACY_ENVIRONMENT } from "@/vendors/claude/claudeSdkPrivacyEnvironment.js";
 import { resolveClaudeCodeExecutablePath } from "@/vendors/claude/resolveClaudeCodeExecutablePath.js";
@@ -202,6 +206,11 @@ class ClaudeAgentConnection implements AcpAgentConnection {
                 mcpServers: Object.fromEntries(mcpServers.map(sdkMcpServer)),
                 ...(this.#attendedOnly ? { disallowedTools: [...ATTENDED_SCHEDULING_TOOLS] } : {}),
                 includePartialMessages: true,
+                // Happy's own tools never ask: each one is already decided by its host, in the mode it runs in.
+                allowedTools: [`mcp__${ACP_BRIDGE_NAME}`],
+                hooks: {
+                    PreToolUse: [{ hooks: [(hook) => this.#refuseNativeTool(sessionId, hook)] }],
+                },
                 // Happy's permission mode decides; full access maps to bypassing Claude's prompts.
                 allowDangerouslySkipPermissions: true,
                 // Claude Code as its user configured it: their settings, CLAUDE.md and skills.
@@ -273,6 +282,37 @@ class ClaudeAgentConnection implements AcpAgentConnection {
         this.#threads.set(sessionId, thread);
         void this.#pump(sessionId, thread);
         return thread;
+    }
+
+    /**
+     * A native tool call the host refuses whatever the mode, such as a write into a repository a chat may only read.
+     * It runs before Claude's own permission decision, so Auto is held to it too. With no answer from a host that
+     * has a rule, the call is refused.
+     */
+    async #refuseNativeTool(sessionId: string, hook: HookInput): Promise<HookJSONOutput> {
+        if (hook.hook_event_name !== "PreToolUse" || hook.tool_name.startsWith("mcp__")) return {};
+        const ask = this.#client.extMethod?.bind(this.#client);
+        if (ask === undefined) return {};
+        let reason: unknown;
+        try {
+            const answer = await ask(ACP_TOOL_REFUSAL_METHOD, {
+                sessionId,
+                tool: hook.tool_name,
+                input: hook.tool_input,
+                cwd: hook.cwd,
+            });
+            reason = answer["reason"];
+        } catch {
+            reason = "Happy could not check this action, so it was refused.";
+        }
+        if (typeof reason !== "string") return {};
+        return {
+            hookSpecificOutput: {
+                hookEventName: "PreToolUse",
+                permissionDecision: "deny",
+                permissionDecisionReason: reason,
+            },
+        };
     }
 
     /** Translate one query's messages into ACP updates and end each prompt at its result. */

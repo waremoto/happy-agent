@@ -11,11 +11,13 @@ import type { SessionEvent, SessionStream } from "@/core/SessionEvent.js";
 import type { SessionRunRequest } from "@/core/SessionRunRequest.js";
 import type { SessionTool } from "@/core/SessionTool.js";
 import type { SessionUsage } from "@/core/SessionUsage.js";
+import { ACP_TOOL_REFUSAL_METHOD } from "@/protocol/acp/AcpProvider.js";
 import type {
     AcpAskPerson,
     AcpConfigOptionValue,
     AcpPermissionMode,
     AcpProviderOptions,
+    AcpRefuseTool,
     AcpTurnEnvironment,
 } from "@/protocol/acp/AcpProvider.js";
 import { acpCompactWithAgent } from "@/protocol/acp/impl/acpCompactWithAgent.js";
@@ -142,6 +144,7 @@ export class AcpSession extends BaseSession {
     #permissionMode: AcpPermissionMode | undefined;
     /** Who decides an action the mode does not allow, for the turn that is running. */
     #askPerson: AcpAskPerson | undefined;
+    #refuseTool: AcpRefuseTool | undefined;
     #turnSignal: AbortSignal | undefined;
     #bridge: AcpToolBridgeServer | undefined;
     readonly #applied = new Map<string, string | boolean>();
@@ -217,6 +220,7 @@ export class AcpSession extends BaseSession {
         const environment = this.#options.environment(ctx);
         this.#permissionMode = environment.permissionMode;
         this.#askPerson = environment.askPerson;
+        this.#refuseTool = environment.refuseTool;
         this.#turnSignal = signal;
         yield { type: "block_start" };
 
@@ -478,6 +482,16 @@ export class AcpSession extends BaseSession {
     #client(): acp.Client {
         return {
             requestPermission: async (params) => this.#answerPermission(params),
+            extMethod: async (method, params) => {
+                if (method !== ACP_TOOL_REFUSAL_METHOD)
+                    throw new Error(`Unknown extension method ${method}.`);
+                const reason = this.#refuseTool?.({
+                    tool: String(params["tool"]),
+                    input: params["input"],
+                    cwd: String(params["cwd"]),
+                });
+                return reason === undefined ? {} : { reason };
+            },
             sessionUpdate: async (params) => {
                 if (this.#replaying || params.sessionId !== this.#acpSessionId) return;
                 // Session-level notices arrive before the agent has a conversation; only turn

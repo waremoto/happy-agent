@@ -238,12 +238,16 @@ function foreignAgentTurnEnvironment(
     const compute = agentModuleConfig(ctx, "compute");
     if (typeof compute?.["cwd"] === "string" && compute["cwd"].length > 0) {
         const askPerson = foreignAgentAskPerson(ctx, route, userInput);
+        const id = agentId(ctx);
         return {
             // Resumed tasks retain the compute directory from when they were created.
             // Use the current owner feed's verified placement for their native harness.
             cwd: attendedRepoPath?.(agentId(ctx) ?? "") ?? compute["cwd"],
             permissionMode: agentPermissionMode(ctx),
             ...(askPerson === undefined ? {} : { askPerson }),
+            ...(id === undefined || userInput === undefined
+                ? {}
+                : { refuseTool: (call) => userInput.nativeToolRefusal(id, call) }),
         };
     }
     const cwd = join(stateDirectory, "detached");

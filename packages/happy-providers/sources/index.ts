@@ -285,6 +285,8 @@ export {
     type AcpBridgeDirectoryFile,
     type AcpConfigOptionValue,
     type AcpAskPerson,
+    type AcpNativeToolCall,
+    type AcpRefuseTool,
     type AcpPermissionMode,
     type AcpPermissionQuestion,
     type AcpProviderOptions,

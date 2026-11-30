@@ -110,6 +110,9 @@ function ticketSessionState(session: AttendedSession, repoPath: string | null): 
     };
 }
 
+const TICKET_WRITE_REFUSAL =
+    "This is the project's repository: read it freely, but never write it. A ticket chat proposes a change with propose_change; a checker changes nothing.";
+
 /** Where an agent that starts in a project's repository may not write (`cwd` is where its relative paths resolve). */
 interface RepoGuard {
     readonly repoPath: string;
@@ -210,6 +213,21 @@ export class OrkestModule implements AgentModule {
             this.#userInput?.setNativeToolPolicy(agentId, undefined);
             this.#repoGuards.set(agentId, { repoPath, cwd: repoPath });
         }
+        // A ticket's or checker's native tools are held to the guard in Auto too, where nothing asks the person.
+        this.#userInput?.setNativeToolRefusal(
+            agentId,
+            applies || isProjectSession(session)
+                ? undefined
+                : (call) =>
+                      repoWriteRefusal({
+                          repoPath,
+                          cwd: call.cwd,
+                          tool: call.tool,
+                          args: call.input,
+                      }) === undefined
+                          ? undefined
+                          : TICKET_WRITE_REFUSAL,
+        );
         return applies;
     }
 
@@ -217,6 +235,7 @@ export class OrkestModule implements AgentModule {
     #unguard(agentId: string): void {
         this.#repoGuards.delete(agentId);
         this.#userInput?.setNativeToolPolicy(agentId, undefined);
+        this.#userInput?.setNativeToolRefusal(agentId, undefined);
     }
 
     /** Resolve the native harness directory from the admitted session, including a resumed task. */
@@ -608,16 +627,14 @@ export class OrkestModule implements AgentModule {
         if (session.intentId === null) return;
         const modelId = HARNESS_MODELS[session.harness];
         if (modelId === undefined) return;
-        // The composer mode is independent of the admitted grant used by project tools.
+        // Every new chat opens in Auto (Julio, 2026-11-30). The composer mode is independent of the admitted grant the
+        // project tools use and of the repository guard, which a ticket or checker chat keeps in every mode.
         const mode: MessageMode = {
             providerId: session.harness,
             modelId,
             effort: "medium",
             serviceTier: null,
-            permissionMode:
-                session.scope?.kind === "project" && session.permissionMode === "workspace_write"
-                    ? "auto"
-                    : session.permissionMode,
+            permissionMode: "auto",
         };
         // GHO-204 (D-33): a session of a project opens at the project's path: its repository when Father names one
         // that exists on this host, else an empty folder inside the task's own. A row with no project opens as before.

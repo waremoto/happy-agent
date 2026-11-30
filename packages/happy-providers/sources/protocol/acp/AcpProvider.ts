@@ -36,6 +36,18 @@ export type AcpAskPerson = (
     signal: AbortSignal,
 ) => Promise<boolean>;
 
+/** One native tool call, and the directory its relative paths resolve against. */
+export interface AcpNativeToolCall {
+    readonly tool: string;
+    readonly input: unknown;
+    readonly cwd: string;
+}
+
+export type AcpRefuseTool = (call: AcpNativeToolCall) => string | undefined;
+
+/** The ACP extension method a foreign agent asks `AcpRefuseTool` through. */
+export const ACP_TOOL_REFUSAL_METHOD = "happy/tool_refusal";
+
 /** Where and under what permission one turn of the foreign agent runs. */
 export interface AcpTurnEnvironment {
     readonly cwd: string;
@@ -45,6 +57,8 @@ export interface AcpTurnEnvironment {
      * does not allow is then put to them instead of being decided by the mode.
      */
     readonly askPerson?: AcpAskPerson;
+    /** Why the host refuses a native tool call in every mode, asked before the agent runs it; undefined when it does not. */
+    readonly refuseTool?: AcpRefuseTool;
 }
 
 /** One ACP session configuration option to set before a prompt. */

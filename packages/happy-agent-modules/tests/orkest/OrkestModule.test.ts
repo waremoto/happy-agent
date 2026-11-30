@@ -354,7 +354,7 @@ describe("Orkest attended owner", () => {
         expect(config?.metadata?.["draft"]).toMatchObject({
             providerId: "codex",
             modelId: "codex-cli/gpt-6.1-sol",
-            permissionMode: "read_only",
+            permissionMode: "auto",
             text: "",
         });
         expect(runtime.modules.orkest.status).toMatchObject({ state: "running", sessions: 1 });

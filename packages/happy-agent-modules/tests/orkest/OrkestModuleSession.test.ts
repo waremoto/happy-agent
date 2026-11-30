@@ -688,6 +688,45 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
         expect(instructions).toContain("The brief.");
     }, 90_000);
 
+    it("opens a ticket and a checker chat in Auto, and still refuses their native writes into the repository", async () => {
+        const candidate = "0195f3a0-0000-7000-8000-0000000000ac";
+        for (const extra of [{}, { verify: { candidateId: candidate } }]) {
+            const repo = await mkdtemp(join(inject("orkestFixtureRoot"), "repo-"));
+            const father = await fakeFather(
+                { kind: "ticket", projectId: PROJECT, path: null, repoPath: repo },
+                { projectId: PROJECT, workLabel: "SYN-9", permissionMode: "read_only", ...extra },
+            );
+            const { runtime } = await happy(father.url, "http://127.0.0.1:9");
+            await openTask(runtime, father);
+            const agent = derivedId("a", RUN);
+            const config = await runtime.system.config(dbCtx(runtime), agent);
+            expect(config?.metadata?.["draft"]).toMatchObject({ permissionMode: "auto" });
+            const refusal = (tool: string, input: unknown) =>
+                runtime.modules.userInput.nativeToolRefusal(agent, { tool, input, cwd: repo });
+            expect(refusal("Edit", { file_path: join(repo, "README.md") })).toContain(
+                "propose_change",
+            );
+            expect(refusal("Bash", { command: "git commit -am x" })).toContain("propose_change");
+            expect(refusal("Read", { file_path: join(repo, "README.md") })).toBeUndefined();
+            expect(refusal("Bash", { command: "git log --oneline" })).toBeUndefined();
+        }
+    }, 120_000);
+
+    it("leaves a project chat's native tools to its own mode", async () => {
+        const repo = await mkdtemp(join(inject("orkestFixtureRoot"), "repo-"));
+        const father = await fakeFather({ ...SCOPE, repoPath: repo });
+        const dashboard = await fakeDashboard();
+        const { runtime } = await happy(father.url, dashboard.url);
+        await openTask(runtime, father);
+        expect(
+            runtime.modules.userInput.nativeToolRefusal(derivedId("a", RUN), {
+                tool: "Edit",
+                input: { file_path: join(repo, "README.md") },
+                cwd: repo,
+            }),
+        ).toBeUndefined();
+    }, 90_000);
+
     it("starts an old ticket row, with no project, in its own task folder as before", async () => {
         const father = await fakeFather(SCOPE, {
             scope: undefined,

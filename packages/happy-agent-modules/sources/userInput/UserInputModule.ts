@@ -113,6 +113,13 @@ type UserInputWaitOutcome =
           readonly timerDriven?: boolean;
       };
 
+/** Why one native tool call is refused, or undefined when it is not. */
+export type NativeToolRefusal = (call: {
+    readonly tool: string;
+    readonly input: unknown;
+    readonly cwd: string;
+}) => string | undefined;
+
 /**
  * One shared user-input capability serves every agent. Request rows are the only durable
  * module state.
@@ -138,6 +145,8 @@ export class UserInputModule implements AgentModule {
      * mode). It only ever allows; a question it does not allow goes to the person's card as before.
      */
     readonly #nativeToolPolicies = new Map<string, (permission: NativeToolPermission) => boolean>();
+    /** Per agent, why a native tool call is refused in every mode, before it runs and without a question. */
+    readonly #nativeToolRefusals = new Map<string, NativeToolRefusal>();
 
     constructor(presence: PresenceModule) {
         this.#store = createSqliteUserInputStorage();
@@ -303,6 +312,19 @@ export class UserInputModule implements AgentModule {
     ): void {
         if (policy === undefined) this.#nativeToolPolicies.delete(agentId);
         else this.#nativeToolPolicies.set(agentId, policy);
+    }
+
+    /** Set (or, with undefined, clear) the rule that refuses an agent's native tool calls in every permission mode. */
+    setNativeToolRefusal(agentId: string, refusal: NativeToolRefusal | undefined): void {
+        if (refusal === undefined) this.#nativeToolRefusals.delete(agentId);
+        else this.#nativeToolRefusals.set(agentId, refusal);
+    }
+
+    nativeToolRefusal(
+        agentId: string,
+        call: { readonly tool: string; readonly input: unknown; readonly cwd: string },
+    ): string | undefined {
+        return this.#nativeToolRefusals.get(agentId)?.(call);
     }
 
     async askForNativeToolPermission(
