@@ -208,8 +208,9 @@ export function ticketCandidateTools(input: TicketToolsInput): readonly AnyAgent
             shouldReviewInAutoMode: () => false,
             description:
                 "Propose a change to the project's repository for this ticket. Give each changed file whole (its full new text) " +
-                "with its repo-relative path, a short title, and the three parts of your ask: what you checked, what you want " +
-                "to do, and why a person must approve it. The change is stored as one commit beside the repository (nothing is " +
+                "with its repo-relative path, a short title, and the three parts of your ask, each one short phrase without a " +
+                'capital or a full stop, read as "<you> checked <checked> and wants to <action>, but needs your approval ' +
+                'because <reason>". The change is stored as one commit beside the repository (nothing is ' +
                 "merged or pushed) and shown to the person as an approval card. Someone else checks it before they can approve.",
             parameters: Type.Object({
                 title: Type.String({ minLength: 1, maxLength: 300 }),
@@ -314,7 +315,7 @@ export function verifyCandidateTools(input: VerifyToolsInput): readonly AnyAgent
                     Type.Literal("needs_review"),
                 ]),
                 reason: Type.String({ minLength: 1, maxLength: 4000 }),
-                checkSet: Type.String({ minLength: 1, maxLength: 200 }),
+                checkSet: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
             }),
             returnType: Type.String(),
             execute: async (_ctx, args) => {
@@ -325,7 +326,7 @@ export function verifyCandidateTools(input: VerifyToolsInput): readonly AnyAgent
                     ...(input.agentName ? { verifierName: input.agentName } : {}),
                     candidateId: c.candidateId,
                     sha256: c.sha256,
-                    checkSet: args.checkSet,
+                    checkSet: args.checkSet ?? "read against the ticket",
                     verdict: args.verdict,
                     reason: args.reason,
                 });
