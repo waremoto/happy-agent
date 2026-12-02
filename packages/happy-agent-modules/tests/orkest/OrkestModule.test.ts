@@ -16,6 +16,7 @@ import {
     type HappyAgentRuntime,
 } from "../../sources/runtime/startHappyAgentRuntime.js";
 import { ScriptedProvider } from "../support/ScriptedProvider.js";
+import { textTurn } from "../support/fixtures.js";
 import { testConfigRootedAt } from "../support/configModule.js";
 import { moduleDatabase } from "../support/moduleDatabase.js";
 
@@ -168,6 +169,12 @@ async function fakeAgency(
                 attempt: run.fence,
                 fenceToken: run.fence,
             });
+        }
+        if (path === `/internal/agency/attended/${RUN}/turn`) {
+            const { fence } = body as { fence: number };
+            return fence === run.fence && run.state === "running"
+                ? send(200, { status: "Ok" })
+                : send(409, { status: "StaleFence" });
         }
         if (path === `/internal/agency/attended/${RUN}/agent-session`) {
             const { fence } = body as { fence: number };
@@ -830,6 +837,40 @@ describe("Orkest attended owner", () => {
         expect(JSON.stringify(links())).not.toContain("/w");
 
         // The person ends it, as in the first test, so the runtime closes cleanly.
+        agency.run.endRequestedAt = new Date().toISOString();
+        await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("proposed");
+    }, 90_000);
+
+    it("reports each finished turn once, with its fence and nothing else", async () => {
+        const provider = new ScriptedProvider([
+            textTurn("First answer."),
+            textTurn("Second answer."),
+        ]);
+        const agency = await fakeAgency();
+        const runtime = await happy(agency.url, true, false, provider);
+        const agentId = derivedId("a", RUN);
+        await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("running");
+
+        const turns = () =>
+            agency.calls.filter((c) => c.path === `/internal/agency/attended/${RUN}/turn`);
+        // Opening the session is not a turn.
+        await delay(2_500);
+        expect(turns()).toHaveLength(0);
+
+        for (const [n, text] of [
+            [1, "Summarize the project."],
+            [2, "And the roadmap?"],
+        ] as const) {
+            await runtime.system.send(dbCtx(runtime), agentId, {
+                role: "user",
+                content: [{ type: "text", text }],
+            });
+            await expect.poll(() => turns().length, { timeout: 15_000 }).toBe(n);
+        }
+        // One report per turn, and only the fence travels: no text, model or path.
+        await delay(4_500);
+        expect(turns().map((c) => c.body)).toEqual([{ fence: 1 }, { fence: 1 }]);
+
         agency.run.endRequestedAt = new Date().toISOString();
         await expect.poll(() => agency.run.state, { timeout: 20_000 }).toBe("proposed");
     }, 90_000);

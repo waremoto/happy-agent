@@ -207,6 +207,21 @@ export class OrkestAgencyClient {
         }
     }
 
+    /**
+     * GHO-220 — a turn of this run's conversation ended, so Orkest can show "Last message" instead of the lease
+     * renewal time. Only the fence travels; Father stamps the time. Display-only: `false` for any refusal.
+     */
+    async reportTurn(runId: string, fence: number): Promise<boolean> {
+        try {
+            const response = await this.#call("POST", `/internal/agency/attended/${runId}/turn`, {
+                fence,
+            });
+            return response.status === 200;
+        } catch {
+            return false;
+        }
+    }
+
     /** Proposed, with one session consumed: the person ended it and the budget counts sessions. */
     async complete(runId: string, fence: number, reason: string): Promise<AgencyAnswer> {
         return answer(

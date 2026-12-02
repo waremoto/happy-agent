@@ -93,6 +93,8 @@ interface OpenSession {
     ticket?: TicketSessionState;
     /** GHO-207.6.2 — the lane (Happy provider) and model last reported for this session's conversation. */
     reportedLane?: SessionLane;
+    /** GHO-220 — a turn ended since Orkest last took a report; sent once, on the next tick. */
+    turnUnreported?: boolean;
 }
 
 interface TicketSessionState {
@@ -335,6 +337,12 @@ export class OrkestModule implements AgentModule {
             },
             // GHO-204 (D-33): a session that starts in the project's repository reads there and never writes there,
             // even in workspace_write; only the task's doc folder is writable.
+            // GHO-220 — the Runs view's "Last message": marked here, reported on the next tick.
+            afterTurn: (_ctx, scope) => {
+                const open = [...this.#open.values()].find((s) => s.agentId === scope.agent.id);
+                if (open !== undefined) open.turnUnreported = true;
+                return undefined;
+            },
             beforeToolCall: (_ctx, scope, call) => {
                 const guard = this.#repoGuards.get(scope.agent.id);
                 if (guard === undefined) return undefined;
@@ -498,6 +506,7 @@ export class OrkestModule implements AgentModule {
         for (const session of await agency.pending())
             await this.#start(ctx, agency, session, workerId);
         for (const open of this.#open.values()) await this.#linkAgentSession(agency, open);
+        for (const open of this.#open.values()) await this.#reportTurn(agency, open);
         for (const open of this.#open.values()) await this.#reportLane(ctx, agency, open);
 
         const now = Date.now();
@@ -741,6 +750,14 @@ export class OrkestModule implements AgentModule {
         );
         if (id === undefined || id === open.linkedAgentSession) return;
         if (await agency.linkAgentSession(open.runId, open.fence, id)) open.linkedAgentSession = id;
+    }
+
+    async #reportTurn(agency: OrkestAgencyClient, open: OpenSession): Promise<void> {
+        if (!open.turnUnreported) return;
+        // Cleared first: a turn that ends while the report is in flight marks it again. A refused report is not
+        // retried (a stale fence or an ended run would refuse every time); the next turn reports again.
+        open.turnUnreported = false;
+        await agency.reportTurn(open.runId, open.fence);
     }
 
     async #resume(
