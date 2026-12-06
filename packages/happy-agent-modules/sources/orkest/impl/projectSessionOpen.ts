@@ -1,4 +1,5 @@
 import type { AttendedSession } from "./OrkestAgencyClient.js";
+import { sessionAgentOf, type SessionAgent } from "./projectSessionAgent.js";
 import { contextSetOf, type ContextFile } from "./projectSessionContext.js";
 import { mainDocOpenPath } from "./projectSessionMainDoc.js";
 import type { OrkestSessionCall, OrkestSessionClient } from "./OrkestSessionClient.js";
@@ -30,6 +31,8 @@ export interface ProjectSessionState {
     docs: number | null;
     /** GHO-205.6.1 — the context set the dashboard sent at open (D-42). */
     context?: readonly ContextFile[];
+    /** ORK-49 — the agent this chat answers as, read at open; absent for an ordinary chat. */
+    agent?: SessionAgent;
 }
 
 export const ROADMAP_PATH = "docs/ROADMAP.md";
@@ -79,6 +82,11 @@ export async function openProjectSession(
     call: OrkestSessionCall,
     state: ProjectSessionState,
 ): Promise<string | undefined> {
+    // ORK-49: a project chat may be with an agent (an older dashboard answers 404: an ordinary chat).
+    if (state.scope.kind === "project") {
+        const agent = sessionAgentOf(await client.tool("agent", call, {}).catch(() => null));
+        if (agent) state.agent = agent;
+    }
     const listed = await client.tool("list_docs", call, {});
     let paths: string[] = [];
     if (listed.ok) {

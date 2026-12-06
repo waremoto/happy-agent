@@ -70,6 +70,9 @@ export const ORKEST_SESSION_TOOLS = [
     "reconcile_roadmap",
     // GHO-205.3.2: the session's main doc, asked before every turn (an older dashboard answers 404).
     "focus",
+    // ORK-49: a chat with an agent reads who it is, and proposes its notes (a person approves; an older dashboard 404s).
+    "agent",
+    "propose_notes",
 ] as const;
 export type OrkestSessionToolName = (typeof ORKEST_SESSION_TOOLS)[number];
 

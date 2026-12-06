@@ -280,6 +280,8 @@ export class OrkestModule implements AgentModule {
                     },
                     // GHO-205.6.1 (D-42): the context set read at open.
                     ...(p.context === undefined ? {} : { context: p.context }),
+                    // ORK-49: the agent this chat answers as.
+                    ...(p.agent === undefined ? {} : { agent: p.agent }),
                 });
             },
             // GHO-205.3.2 (D-46): before every turn the session asks for its main doc; when it moved, or the person

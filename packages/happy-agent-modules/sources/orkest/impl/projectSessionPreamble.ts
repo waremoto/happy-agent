@@ -1,4 +1,5 @@
 import { documentContract, documentOutline } from "../hoja/assist/index.mjs";
+import { AGENT_CONTEXT_PREFIX, agentSection, type SessionAgent } from "./projectSessionAgent.js";
 import { contextSection, type ContextFile } from "./projectSessionContext.js";
 
 /**
@@ -32,6 +33,8 @@ export interface ProjectSessionPreambleInput {
     };
     /** GHO-205.6.1 — the context set read at open (D-42). */
     readonly context?: readonly ContextFile[];
+    /** ORK-49 — the agent this chat answers as (its brief, notes and record, as the dashboard built them). */
+    readonly agent?: SessionAgent;
 }
 
 export const SESSION_TOOL_NAMES = [
@@ -69,6 +72,7 @@ export function projectSessionPreamble(input: ProjectSessionPreambleInput): stri
         `Read Orkest through your tools (${SESSION_TOOL_NAMES.join(", ")}); never guess what a doc, ticket or run says. Every read is made as the person who opened this session and stays inside this project.`,
         "Status is never evidence: a ticket, tracker or roadmap node is done only with something a person can open (a commit, a receipt, a promoted tracker). You never approve, accept, merge, start runs or change settings; when something waits for the person, say what and why.",
     );
+    if (input.agent) lines.push(agentSection(input.agent));
     if (input.workingDirectory) {
         const { repoPath, taskPath, harnessMode, missingRepoPath } = input.workingDirectory;
         lines.push(
@@ -96,7 +100,11 @@ export function projectSessionPreamble(input: ProjectSessionPreambleInput): stri
     lines.push(
         "read_doc(path) also writes that doc's working copy into your task folder (docs/<name>.md becomes doc/<name>.md), the only place you write. propose_document(path, why) sends that whole working copy; it changes nothing until the person accepts it on the Board. If it answers that the doc moved, the working copy now holds the current text: apply your change again and call it again.",
     );
-    if (input.context && input.context.length > 0) lines.push(contextSection(input.context));
+    // ORK-49: the agent's text is its own section above; the context set does not carry it twice.
+    const context = (input.context ?? []).filter(
+        (f) => !(input.agent && f.path.startsWith(AGENT_CONTEXT_PREFIX)),
+    );
+    if (context.length > 0) lines.push(contextSection(context));
     if (input.focus) {
         const reference = {
             path: input.focus.path,

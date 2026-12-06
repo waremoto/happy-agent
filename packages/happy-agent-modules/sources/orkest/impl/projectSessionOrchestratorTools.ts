@@ -116,6 +116,22 @@ export function projectSessionOrchestratorTools(
             "Mark one change note as told (the runId and state read_notes gave).",
             Type.Object({ runId: Type.String(), state: Type.String() }),
         ),
+        // ORK-49: a chat with an agent. Only a proposal: the person approves it on a card and Orkest writes it as them.
+        tool(
+            "agent",
+            "In a chat with a workspace agent: read who you are again (brief, notes with their rev, record). An ordinary chat answers agent: null.",
+            Type.Object({}),
+        ),
+        tool(
+            "propose_notes",
+            "In a chat with a workspace agent, when the person teaches you something to remember: propose your WHOLE new notes text. Merge the new fact into what is there, prune what is stale, keep it under 8192 bytes, never just append; cite the source of a fact. base is the notes rev the agent tool gave. The person approves it on a card; nothing changes until they do.",
+            Type.Object({
+                text: Type.String({ description: "The whole new notes text, under 8192 bytes" }),
+                why: Type.String({ description: "One sentence: what you learned and from whom" }),
+                base: Type.String({ description: "The rev of the notes you were shown" }),
+            }),
+            true,
+        ),
         tool(
             "reconcile_roadmap",
             "Compare docs/ROADMAP.md with the evidence its nodes' refs point at (tickets, trackers, receipts of the runs this chat started) and get the suggested status changes. Then propose them as one edit of the roadmap; a node goes to done only with its receipt or promoted tracker in its note.",
@@ -137,7 +153,7 @@ async function orchestratorTool(
     }
     if (!answer.ok) return refusal(answer);
     const body = (answer.body ?? {}) as Record<string, unknown>;
-    if (name === "start_run" || name === "propose_ticket") {
+    if (name === "start_run" || name === "propose_ticket" || name === "propose_notes") {
         if (body.state === "started") {
             const a = (body.allowance ?? {}) as { used?: unknown; maxPerDay?: unknown };
             return `Started the unattended run on ${String(body.ticket)} (run ${String(body.runId)}) under the project's standing allowance (${String(a.used)} of ${String(a.maxPerDay)} today). Tell the person; you will get a note when it ends.`;
@@ -171,6 +187,16 @@ function refusal(answer: Exclude<OrkestSessionAnswer, { ok: true }>): string {
             return "mode must be 'afk' (unattended) or 'attended' (a conversation).";
         case "ORKEST_SESSION_BAD_HARNESS":
             return "harness must be 'claude' or 'codex'.";
+        case "ORKEST_SESSION_NOT_AN_AGENT_CHAT":
+            return "This chat is not with an agent, so there are no notes to change.";
+        case "ORKEST_AGENT_NOTES_TOO_LARGE":
+            return "Those notes are over 8192 bytes. Merge and prune them, then propose again.";
+        case "ORKEST_AGENT_NOTES_STALE":
+            return "Your notes changed since you read them. Call the agent tool, apply your change to the current notes, and propose again.";
+        case "ORKEST_AGENT_NOTES_UNCHANGED":
+            return "That is the same text as your notes now; nothing to propose.";
+        case "ORKEST_AGENT_NOTES_BAD_PROPOSAL":
+            return "propose_notes needs the whole text, a one-sentence why and the base rev the agent tool gave.";
         default:
             if (answer.status === 404) return `Not found (${answer.error}).`;
             return `Orkest refused this (${answer.status} ${answer.error}).`;
