@@ -80,6 +80,8 @@ interface ApprovalRow {
     reason: string;
     inputSha256: string;
     inputPreview: string;
+    kind?: string;
+    detail?: Record<string, unknown>;
 }
 
 /**
@@ -89,6 +91,8 @@ interface ApprovalRow {
 async function fakeAfkAgency(
     options: {
         autoAnswer?: "approved" | "denied";
+        /** GHO-240 — how the start card of a mapped host run is answered; approved unless a test says otherwise. */
+        startAnswer?: "approved" | "denied" | "pending";
         projectId?: string;
         additionalRuns?: Array<{ runId: string; intentId: string; projectId?: string }>;
         bounded?: { wallSeconds: number; maxAttempts: number; started?: boolean };
@@ -265,13 +269,17 @@ async function fakeAfkAgency(
             const approvalKey = `${targetRun.runId}:${ask.key}`;
             const existing = approvals.get(approvalKey);
             if (existing) return send(200, existing);
+            const placement = ask.kind === "placement";
+            const answer = placement ? (options.startAnswer ?? "approved") : options.autoAnswer;
             const row: ApprovalRow = {
                 approvalId: `approval-${approvals.size + 1}`,
                 runId: targetRun.runId,
                 key: ask.key,
                 tool: ask.tool,
-                state: options.autoAnswer ?? "pending",
-                answeredBy: options.autoAnswer === undefined ? null : "human-1",
+                kind: ask.kind ?? "tool",
+                ...(ask.detail === undefined ? {} : { detail: ask.detail }),
+                state: answer === undefined || answer === "pending" ? "pending" : answer,
+                answeredBy: answer === undefined || answer === "pending" ? null : "human-2",
                 note: null,
                 summary: ask.summary,
                 reason: ask.reason,
@@ -306,6 +314,15 @@ async function fakeAfkAgency(
         runs,
         approvals,
         of,
+        /** GHO-240 — the asks for a gated call, without the start card. */
+        toolAsks: () =>
+            of("/approvals").filter(
+                (call) => (call.body as { kind?: string } | null)?.kind !== "placement",
+            ),
+        startAsks: () =>
+            of("/approvals").filter(
+                (call) => (call.body as { kind?: string } | null)?.kind === "placement",
+            ),
         progress: () =>
             of("/publish").map((call) => (call.body as { payload: { text: string } }).payload.text),
         receipts: () =>
@@ -764,7 +781,14 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
             JSON.stringify({
                 tenant: "tenant-1",
                 writableRoot,
-                projects: { "film-1": { path: repo, policyRevision, policyRole: "director" } },
+                projects: {
+                    "film-1": {
+                        path: repo,
+                        policyRevision,
+                        policyRole: "director",
+                        host: "allowed",
+                    },
+                },
             }),
         );
         const installation = await afkInstallation(agency.url, {
@@ -790,7 +814,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         expect(await readFile(join(deliverables, "hello.txt"), "utf8")).toBe("hello");
         expect(await readFile(join(privateFiles, "hello.txt")).catch(() => "")).toBe("");
         expect(await readFile(join(sibling, "hello.txt")).catch(() => "")).toBe("");
-        expect(agency.of("/approvals")).toHaveLength(1);
+        expect(agency.toolAsks()).toHaveLength(1);
         expect(agency.progress()).toContain("Blocked outside the supported project scope: Write");
         const task = await runtime.modules.tasks.get(dbCtx(runtime), afkDerivedId("t", RUN));
         expect(await realpath(task!.path)).not.toBe(await realpath(repo));
@@ -830,6 +854,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                     "film-1": {
                         path: repo,
                         policyRevision: git("rev-parse", "HEAD").toString().trim(),
+                        host: "allowed",
                     },
                 },
             }),
@@ -851,7 +876,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         );
         await new Promise((resolve) => setTimeout(resolve, 5_000));
         expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
-        expect(agency.of("/approvals")).toHaveLength(1);
+        expect(agency.toolAsks()).toHaveLength(1);
         expect(agency.progress()).toContain("Approved: Read");
     }, 90_000);
 
@@ -889,6 +914,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                     "film-1": {
                         path: repo,
                         policyRevision: git("rev-parse", "HEAD").toString().trim(),
+                        host: "allowed",
                     },
                 },
             }),
@@ -919,7 +945,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
             decision: "ran",
         });
         expect(calls[1]?.decision).not.toBe("ran");
-        expect(agency.of("/approvals")).toHaveLength(1);
+        expect(agency.toolAsks()).toHaveLength(1);
         const brief = (await userTexts(runtime)).join(" ");
         expect(brief).toContain(
             "Actions the project's trusted policy allows inside this folder run directly",
@@ -990,6 +1016,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                     "film-good": {
                         path: repo,
                         policyRevision: git("rev-parse", "HEAD").toString().trim(),
+                        host: "allowed",
                     },
                 },
             }),
@@ -1316,4 +1343,218 @@ describe("Orkest AFK tool policy (GHO-189.3.2)", () => {
             toolCalls: [{ tool: "Write", decision: "approved" }],
         });
     }, 120_000);
+});
+
+/** GHO-240 — a mapped project with a committed trusted policy and the operator's map. */
+async function mappedProject(
+    options: { allow?: string[]; host?: boolean; files?: Record<string, string> } = {},
+) {
+    const scratch = await mkdtemp(join(tmpdir(), "happy-afk-start-"));
+    cleanups.push(async () => await rm(scratch, { recursive: true, force: true }));
+    const writableRoot = join(scratch, "projects");
+    const repo = join(writableRoot, "film-one");
+    await mkdir(join(repo, ".claude"), { recursive: true });
+    await writeFile(
+        join(repo, ".claude", "settings.json"),
+        JSON.stringify({ permissions: { allow: options.allow ?? [], deny: [] } }),
+    );
+    for (const [path, text] of Object.entries(options.files ?? {})) {
+        await mkdir(dirname(join(repo, path)), { recursive: true });
+        await writeFile(join(repo, path), text);
+    }
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    git("init", "-q");
+    git("add", ".");
+    git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "trusted settings",
+    );
+    const policyRevision = git("rev-parse", "HEAD").toString().trim();
+    const projectsFile = join(scratch, "afk-projects.json");
+    await writeFile(
+        projectsFile,
+        JSON.stringify({
+            tenant: "tenant-1",
+            writableRoot,
+            projects: {
+                "film-1": {
+                    path: repo,
+                    policyRevision,
+                    ...(options.host === false ? {} : { host: "allowed" }),
+                },
+            },
+        }),
+    );
+    return {
+        repo,
+        policyRevision,
+        extra: { ORKEST_AFK_TENANT: "tenant-1", ORKEST_AFK_PROJECTS_FILE: projectsFile },
+    };
+}
+
+describe("Orkest AFK start card (GHO-240, D-85)", () => {
+    it("start card: a mapped host run asks once before the brief, and works after a person approves", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1", startAnswer: "pending" });
+        const project = await mappedProject({
+            files: { "package.json": "{}", "pnpm-lock.yaml": "lockfileVersion: '9.0'\n" },
+        });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const provider = new ScriptedProvider([textTurn("Done.")]);
+        const runtime = await afkHappy(installation, provider);
+
+        await expect.poll(() => agency.startAsks().length, { timeout: 30_000 }).toBe(1);
+        const ask = agency.startAsks()[0]!.body as {
+            key: string;
+            kind: string;
+            tool: string;
+            summary: string;
+            detail: {
+                place: string;
+                host: string;
+                folder: string;
+                policyRevision: string;
+                runsUnasked: string[];
+                stillAsks: string[];
+                fit: { level: string; findings: unknown[] };
+                container: { available: boolean; reason: string };
+            };
+        };
+        expect(ask.key).toBe(`placement:start:${project.policyRevision}`);
+        expect(ask.summary).toContain("WAR-9 will work directly on");
+        expect(ask.detail.place).toBe("host");
+        expect(await realpath(ask.detail.folder)).toBe(await realpath(project.repo));
+        expect(ask.detail.policyRevision).toBe(project.policyRevision);
+        expect(ask.detail.fit.level).toBe("good");
+        expect(ask.detail.container).toEqual({
+            available: false,
+            reason: "No container place yet: roadmap m2-afk-vm",
+        });
+        expect(ask.detail.stillAsks.length).toBeGreaterThan(0);
+        // Nothing reached the model while the card waits, and the lease is kept.
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        expect(await userTexts(runtime)).toHaveLength(0);
+        expect(agency.run.state).toBe("running");
+        expect(agency.progress()).toContain("Waiting for the start card");
+
+        const [row] = [...agency.approvals.values()];
+        row!.state = "approved";
+        row!.answeredBy = "human-2";
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("proposed");
+        const brief = (await userTexts(runtime)).join(" ");
+        expect(brief).toContain("directly on this host");
+        expect(brief).toContain("human-2");
+        expect(agency.startAsks()).toHaveLength(1);
+        expect(agency.receipts()[0]).toMatchObject({
+            placement: "host",
+            startApproval: {
+                key: `placement:start:${project.policyRevision}`,
+                answeredBy: "human-2",
+            },
+        });
+    }, 90_000);
+
+    it("start card: Don't run ends the run declined as start_declined before any brief", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1", startAnswer: "denied" });
+        const project = await mappedProject();
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const runtime = await afkHappy(
+            installation,
+            new ScriptedProvider([textTurn("Must not run.")]),
+        );
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("declined");
+        expect(agency.completes()).toEqual([
+            {
+                fence: 1,
+                proposed: false,
+                consumed: 1,
+                reason: "start_declined",
+                outcome: "declined",
+            },
+        ]);
+        expect(await userTexts(runtime)).toHaveLength(0);
+        expect(agency.progress()).toContain("Ended: a person chose not to run it on the host");
+    }, 90_000);
+
+    it("start card: a project the operator did not allow on the host never starts and asks nothing", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1" });
+        const project = await mappedProject({ host: false });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const runtime = await afkHappy(
+            installation,
+            new ScriptedProvider([textTurn("Must not run.")]),
+        );
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("failed");
+        expect(agency.completes()[0]).toMatchObject({
+            proposed: false,
+            reason: "host_not_allowed",
+        });
+        expect(agency.of("/approvals")).toHaveLength(0);
+        expect(await userTexts(runtime)).toHaveLength(0);
+    }, 90_000);
+
+    it("start card shell: a declined start card leaves the bare shell rule unused", async () => {
+        const shell = process.platform === "win32" ? "PowerShell" : "Bash";
+        const agency = await fakeAfkAgency({ projectId: "film-1", startAnswer: "denied" });
+        const project = await mappedProject({ allow: [shell] });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const shellTurn = () =>
+            (async function* () {
+                yield* toolCallTurn(
+                    "callshell1",
+                    shell,
+                    JSON.stringify({ command: "echo inside" }),
+                );
+            })();
+        const runtime = await afkHappy(
+            installation,
+            new ScriptedProvider([shellTurn, textTurn("Done.")]),
+        );
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("declined");
+        expect(await userTexts(runtime)).toHaveLength(0);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([]);
+    }, 90_000);
+
+    it("start card shell: after the start card the bare rule runs the shell unasked, and a restart reuses the answer", async () => {
+        const shell = process.platform === "win32" ? "PowerShell" : "Bash";
+        const agency = await fakeAfkAgency({ projectId: "film-1", startAnswer: "pending" });
+        const project = await mappedProject({ allow: [shell] });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const first = await afkHappy(installation, new ScriptedProvider([hangingTurn()]));
+        await expect.poll(() => agency.startAsks().length, { timeout: 30_000 }).toBe(1);
+        await first.closeForTest();
+        const [row] = [...agency.approvals.values()];
+        row!.state = "approved";
+        row!.answeredBy = "human-2";
+
+        const shellTurn = () =>
+            (async function* () {
+                yield* toolCallTurn(
+                    "callshell1",
+                    shell,
+                    JSON.stringify({ command: "echo inside" }),
+                );
+            })();
+        const second = await afkHappy(
+            installation,
+            new ScriptedProvider([shellTurn, textTurn("Done.")]),
+        );
+        for (let waited = 0; agency.run.state !== "proposed" && waited < 90_000; waited += 500) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        expect(agency.run.state, JSON.stringify(second.modules.orkestAfk.status)).toBe("proposed");
+        // The second process asked with the same key and got the stored answer: still one card.
+        expect(agency.approvals.size).toBe(1);
+        expect(new Set(agency.startAsks().map((c) => (c.body as { key: string }).key))).toEqual(
+            new Set([`placement:start:${project.policyRevision}`]),
+        );
+        expect(agency.toolAsks()).toHaveLength(0);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: shell, decision: "ran" }),
+        ]);
+    }, 150_000);
 });
