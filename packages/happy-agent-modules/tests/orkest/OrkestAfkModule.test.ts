@@ -855,6 +855,74 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         expect(agency.progress()).toContain("Approved: Read");
     }, 90_000);
 
+    it("runs a shell the pinned project allows by a bare rule, and still asks for one with secrets", async () => {
+        const agency = await fakeAfkAgency({ autoAnswer: "approved", projectId: "film-1" });
+        const scratch = await mkdtemp(join(tmpdir(), "happy-afk-shell-"));
+        cleanups.push(async () => await rm(scratch, { recursive: true, force: true }));
+        const writableRoot = join(scratch, "projects");
+        const repo = join(writableRoot, "film-one");
+        await mkdir(join(repo, ".claude"), { recursive: true });
+        const shell = process.platform === "win32" ? "PowerShell" : "Bash";
+        await writeFile(
+            join(repo, ".claude", "settings.json"),
+            JSON.stringify({ permissions: { allow: [shell], deny: [] } }),
+        );
+        const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+        git("init", "-q");
+        git("add", ".");
+        git(
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "trusted settings",
+        );
+        const projectsFile = join(scratch, "afk-projects.json");
+        await writeFile(
+            projectsFile,
+            JSON.stringify({
+                tenant: "tenant-1",
+                writableRoot,
+                projects: {
+                    "film-1": {
+                        path: repo,
+                        policyRevision: git("rev-parse", "HEAD").toString().trim(),
+                    },
+                },
+            }),
+        );
+        const installation = await afkInstallation(agency.url, {
+            extra: { ORKEST_AFK_TENANT: "tenant-1", ORKEST_AFK_PROJECTS_FILE: projectsFile },
+        });
+        const shellTurn = (callId: string, args: Record<string, unknown>) => () =>
+            (async function* () {
+                yield* toolCallTurn(callId, shell, JSON.stringify(args));
+            })();
+        const runtime = await afkHappy(
+            installation,
+            new ScriptedProvider([
+                shellTurn("callshell1", { command: "echo inside" }),
+                shellTurn("callshell2", { command: "echo secret", secrets: ["deploy"] }),
+                textTurn("Done."),
+            ]),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
+        const calls = (agency.receipts()[0]?.toolCalls ?? []) as Array<{ decision?: string }>;
+        expect(calls[0], JSON.stringify(agency.receipts())).toMatchObject({
+            tool: shell,
+            decision: "ran",
+        });
+        expect(calls[1]?.decision).not.toBe("ran");
+        expect(agency.of("/approvals")).toHaveLength(1);
+        const brief = (await userTexts(runtime)).join(" ");
+        expect(brief).toContain(
+            "Actions the project's trusted policy allows inside this folder run directly",
+        );
+    }, 90_000);
+
     it("leaves a server-bound run pending when the trusted tenant map belongs to another tenant", async () => {
         const agency = await fakeAfkAgency({ projectId: "film-1" });
         const scratch = await mkdtemp(join(tmpdir(), "happy-afk-wrong-tenant-"));

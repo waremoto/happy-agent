@@ -90,6 +90,17 @@ const AFK_PATH_ARGUMENTS: ReadonlySet<string> = new Set([
 const AFK_PATTERN_IS_PATH: ReadonlySet<string> = new Set(["Glob", "list_dir"]);
 
 /**
+ * Shell tools a mapped project's trusted policy may allow by a bare rule (`"Bash"`, `"PowerShell"`).
+ * A rule with a specifier, such as `Bash(git status:*)`, does not count: a command line cannot be
+ * confined by pattern, so a project either trusts its shells in full or every shell call asks.
+ * The operator opts in per project by committing the rule at the pinned policy revision.
+ */
+export const AFK_SHELL_TOOLS: ReadonlySet<string> = new Set(["Bash", "PowerShell"]);
+
+/** The arguments a shell call may use to name its working directory (each vendor's spelling). */
+const AFK_SHELL_DIRECTORY_ARGUMENTS = ["cwd", "workdir", "working_directory", "directory"] as const;
+
+/**
  * True when every path a read-only call names resolves inside the run's own folder (GHO-189 audit).
  * Only then does it run unasked; a read anywhere else (the worker's token files, the operator's
  * `.env`, another run) goes to a person like any other action. Anything it cannot read as a path
@@ -715,7 +726,9 @@ export class OrkestAfkModule implements AgentModule {
         const text = [
             `Orkest work item ${heading}`,
             run.brief,
-            "You are working unattended in this task's folder. Reading files inside this task's folder runs directly; every other action, reading elsewhere included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed.",
+            run.projectId == null
+                ? "You are working unattended in this task's folder. Reading files inside this task's folder runs directly; every other action, reading elsewhere included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed."
+                : "You are working unattended in this project's folder. Actions the project's trusted policy allows inside this folder run directly; every other action, anything outside this folder included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed.",
         ]
             .filter((part) => part.trim().length > 0)
             .join("\n\n")
@@ -862,6 +875,17 @@ export class OrkestAfkModule implements AgentModule {
             (tool === "Write" || tool === "Edit") &&
             !dangerousWrite &&
             (allowlisted || allowedByPath)
+        ) {
+            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            await this.#progress(held, `Running: ${tool}`);
+            return { type: "run" };
+        }
+        if (
+            AFK_SHELL_TOOLS.has(tool) &&
+            held.project !== undefined &&
+            !dangerousWrite &&
+            projectRuleDecision(held.project.allowedRules, tool) &&
+            (await shellStaysInProject(held.project.path, call.arguments))
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
             await this.#progress(held, `Running: ${tool}`);
@@ -1169,4 +1193,25 @@ export function afkDerivedId(kind: "t" | "w" | "a" | "m", seed: string): string 
 /** The run's task folder name: recognisable as an AFK run, stable across restarts. */
 export function afkFolderName(runId: string): string {
     return `${AFK_FOLDER_PREFIX}${createHash("sha256").update(`orkest-afk:f:${runId}`).digest("hex").slice(0, 24)}`;
+}
+
+/**
+ * True when a shell call asks for no secret bundle and names no working directory outside the
+ * project (Happy's own shells always start in the project; other vendors may name one). The command
+ * line itself is not inspected: allowing a shell trusts it in full, but never with secrets.
+ */
+async function shellStaysInProject(projectPath: string, args: unknown): Promise<boolean> {
+    if (args === null || typeof args !== "object" || Array.isArray(args)) return false;
+    const record = args as Record<string, unknown>;
+    const secrets = record.secrets;
+    if (secrets !== undefined && secrets !== null) {
+        if (!Array.isArray(secrets) || secrets.length > 0) return false;
+    }
+    for (const key of AFK_SHELL_DIRECTORY_ARGUMENTS) {
+        const value = record[key];
+        if (value === undefined || value === null) continue;
+        const scope = await projectPathsResolveInside(projectPath, "Bash", { directory: value });
+        if (!scope.inside) return false;
+    }
+    return true;
 }
