@@ -134,6 +134,121 @@ export function afkReadStaysInside(tool: string, directory: string, args: unknow
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * GHO-241 — calls that never reach a person: waiting, and reading what an earlier shell call printed. They touch nothing
+ * outside the run (operator, 2026-12-10: "making approval a rare need").
+ */
+export const AFK_HARMLESS_TOOLS: ReadonlySet<string> = new Set([
+    "wait",
+    "wait_until",
+    "BashOutput",
+    "PowerShellOutput",
+    "TaskOutput",
+    "get_command_or_subagent_output",
+]);
+
+/** Every vendor's shell tool, and the argument that holds its command line. */
+const AFK_ANY_SHELL: ReadonlyMap<string, string> = new Map([
+    ["Bash", "command"],
+    ["PowerShell", "command"],
+    ["exec_command", "cmd"],
+    ["run_terminal_command", "command"],
+]);
+
+/**
+ * GHO-241 — one read-only git command: `git status|diff|log|show` with plain arguments. No shell metacharacters (so
+ * nothing chains, pipes, redirects or substitutes), no option that writes a file, compares outside the repository or
+ * runs a configured program, and no absolute or parent path.
+ */
+export function afkReadOnlyGit(command: string): boolean {
+    const line = command.trim();
+    if (line.length === 0 || line.length > 300) return false;
+    if (/[;&|<>`$(){}\[\]*?!\n\r\\"']/.test(line)) return false;
+    const words = line.split(/\s+/);
+    if (words[0] !== "git") return false;
+    if (!["status", "diff", "log", "show"].includes(words[1] ?? "")) return false;
+    for (const word of words.slice(2)) {
+        if (/^--(output|no-index|ext-diff|exec|textconv)/.test(word)) return false;
+        if (word.startsWith("-c") && !word.startsWith("--")) return false;
+        if (word.startsWith("/") || word.startsWith("~") || /^[A-Za-z]:/.test(word)) return false;
+        if (word.split("/").includes("..")) return false;
+    }
+    return true;
+}
+
+/** GHO-241 — a file that usually holds a secret: reading it still asks, even inside the project. */
+export function afkSecretPath(path: string): boolean {
+    const name = (path.replaceAll("\\", "/").split("/").pop() ?? "").toLowerCase();
+    return (
+        name === ".env" ||
+        name.startsWith(".env.") ||
+        /\.(pem|key|p12|pfx|keystore|jks)$/.test(name) ||
+        /^id_(rsa|dsa|ecdsa|ed25519)/.test(name) ||
+        /^secrets?\.(json|ya?ml|toml|env|txt)$/.test(name) ||
+        name === ".npmrc" ||
+        name === ".netrc" ||
+        name === ".pgpass"
+    );
+}
+
+const SUMMARY_MAX = 200;
+
+/** GHO-241 — what the run wants, as one plain line: "MM-206 wants to wait 20 seconds". */
+export function afkAskSummary(workLabel: string, tool: string, args: unknown): string {
+    const record =
+        args !== null && typeof args === "object" && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : {};
+    const text = (value: unknown): string =>
+        typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    const path = text(
+        record.file_path ?? record.path ?? record.notebook_path ?? record.absolute_path,
+    );
+    let action: string;
+    const shellArgument = AFK_ANY_SHELL.get(tool);
+    if (tool === "wait") {
+        const duration = record.duration;
+        action =
+            typeof duration === "string" || typeof duration === "number"
+                ? `wait ${duration}`
+                : duration !== null && typeof duration === "object"
+                  ? `wait ${Object.entries(duration as Record<string, unknown>)
+                        .map(([unit, amount]) => `${String(amount)} ${unit}`)
+                        .join(" ")}`
+                  : "wait";
+    } else if (tool === "wait_until") {
+        action = `wait until ${text(String(record.at ?? ""))}`.trim();
+    } else if (shellArgument !== undefined) {
+        const description = text(record.description).replace(/[.\s]+$/, "");
+        action =
+            description.length > 0
+                ? description.charAt(0).toLowerCase() + description.slice(1)
+                : `run \`${text(record[shellArgument])}\``;
+    } else if ((tool === "Write" || tool === "write_file") && path) action = `write ${path}`;
+    else if ((tool === "Edit" || tool === "search_replace" || tool === "apply_patch") && path)
+        action = `edit ${path}`;
+    else if (AFK_READ_ONLY_TOOLS.has(tool) && path) action = `read ${path}`;
+    else if (typeof record.url === "string") action = `open ${text(record.url)}`;
+    else if (typeof record.query === "string" && /search/i.test(tool))
+        action = `search the web for "${text(record.query)}"`;
+    else action = `use ${tool}`;
+    const line = `${workLabel} wants to ${action}`;
+    return line.length <= SUMMARY_MAX ? line : `${line.slice(0, SUMMARY_MAX - 1)}…`;
+}
+
+/** GHO-241 — the agent's own last words before a call, as the ask's reason: one paragraph, at most 300 characters. */
+function afkOwnWords(text: string): string {
+    const paragraphs = text
+        .split(/\n\s*\n/)
+        .map((part) => part.replace(/\s+/g, " ").trim())
+        .filter(Boolean);
+    const last = paragraphs.at(-1) ?? "";
+    if (last.length <= 300) return last;
+    const sentences = last.match(/[^.!?]+[.!?]+/g) ?? [last];
+    const sentence = (sentences.at(-1) ?? last).trim();
+    return sentence.length <= 300 ? sentence : `${sentence.slice(0, 299)}…`;
+}
+
 type Outcome = "proposed" | "declined" | "stopped" | "failed";
 
 interface ToolCallRecord {
@@ -169,6 +284,8 @@ interface HeldRun {
     turns: number;
     text: string;
     lastText: string;
+    /** GHO-241 — what the agent said just before its next call; read once, by that call's ask. */
+    intent: string;
     deadlineAt?: number;
     deadlineExpired: boolean;
     deadlineTimer?: ReturnType<typeof setTimeout>;
@@ -754,6 +871,7 @@ export class OrkestAfkModule implements AgentModule {
             turns: 0,
             text: "",
             lastText: "",
+            intent: "",
             deadlineExpired: false,
         };
         this.#held.set(run.runId, held);
@@ -975,6 +1093,9 @@ export class OrkestAfkModule implements AgentModule {
         if (held === undefined) return await this.#unheld(ctx, scope.agent.id);
         const tool = call.tool.name;
         const inputSha256 = createHash("sha256").update(stableJson(call.arguments)).digest("hex");
+        // What the agent said before this call belongs to this call only.
+        const intent = held.intent;
+        held.intent = "";
         if (this.#deadlineReached(held)) {
             void this.#expireDeadline(held);
             return refusal("The bounded run deadline has passed. This action did not run.");
@@ -1045,11 +1166,23 @@ export class OrkestAfkModule implements AgentModule {
             pathCandidates!.every((candidate) =>
                 projectRuleDecision(held.project!.allowedRules, tool, candidate),
             );
+        if (AFK_HARMLESS_TOOLS.has(tool)) {
+            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            await this.#progress(held, `Running: ${tool}`);
+            return { type: "run" };
+        }
+        // GHO-241 — a read inside the project runs unasked unless a deny rule names it (above) or it is a secret.
+        const readsSecret =
+            pathCandidates?.some(afkSecretPath) === true ||
+            afkNamedPaths(call.arguments).some(afkSecretPath);
         if (
             AFK_READ_ONLY_TOOLS.has(tool) &&
-            (held.project === undefined || pathScope?.inside === true) &&
-            (held.project === undefined || allowlisted || allowedByPath) &&
-            afkReadStaysInside(tool, held.directory, call.arguments)
+            !readsSecret &&
+            // A mapped project's scope is resolved through real paths (Windows short names included); a task folder's
+            // by its own lexical check.
+            (held.project === undefined
+                ? afkReadStaysInside(tool, held.directory, call.arguments)
+                : pathScope?.inside === true)
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
             await this.#progress(held, `Running: ${tool}`);
@@ -1059,6 +1192,20 @@ export class OrkestAfkModule implements AgentModule {
             call.arguments !== null &&
             typeof call.arguments === "object" &&
             (call.arguments as Record<string, unknown>).dangerouslyDisableSandbox === true;
+        // GHO-241 — a read-only git command in the run's own folder (status, diff, log, show).
+        const shellArgument = AFK_ANY_SHELL.get(tool);
+        if (
+            shellArgument !== undefined &&
+            !dangerousWrite &&
+            typeof (call.arguments as Record<string, unknown> | null)?.[shellArgument] ===
+                "string" &&
+            afkReadOnlyGit((call.arguments as Record<string, string>)[shellArgument]!) &&
+            (await shellStaysInProject(held.project?.path ?? held.directory, call.arguments))
+        ) {
+            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            await this.#progress(held, `Running: ${tool}`);
+            return { type: "run" };
+        }
         if (
             (tool === "Write" || tool === "Edit") &&
             !dangerousWrite &&
@@ -1085,22 +1232,13 @@ export class OrkestAfkModule implements AgentModule {
         if (client === undefined)
             return refusal("The Orkest owner is not running; the action did not run.");
         const key = `${tool}:${inputSha256.slice(0, 32)}`;
-        let summary = `Run ${tool}`;
-        try {
-            const described = call.tool.describeAutoPermissionAction?.(
-                call.arguments as never,
-                ctx,
-            );
-            if (typeof described === "string" && described.trim().length > 0)
-                summary = described.slice(0, 500);
-        } catch {
-            // The plain summary stands.
-        }
+        // GHO-241 — one plain line, and the agent's own words as the reason; the exact call stays in inputPreview.
+        const summary = afkAskSummary(held.workLabel, tool, call.arguments);
         let approval = await client.requestApproval(held.runId, held.fence, {
             key,
             tool,
             summary,
-            reason: "An unattended Orkest run needs a person's approval for every action beyond reading files.",
+            reason: afkOwnWords(intent),
             inputSha256,
             inputPreview: stableJson(call.arguments).slice(0, PREVIEW_LIMIT),
         });
@@ -1339,8 +1477,10 @@ export class OrkestAfkModule implements AgentModule {
         if (event.type === "text_start") held.text = "";
         else if (event.type === "text_delta")
             held.text = (held.text + event.delta).slice(-SUMMARY_LIMIT);
-        else if (event.type === "text_end" && held.text.trim().length > 0)
+        else if (event.type === "text_end" && held.text.trim().length > 0) {
             held.lastText = held.text;
+            held.intent = held.text;
+        }
     }
 
     /** One progress line; ordinary lines at most every five seconds. Never throws. */
@@ -1416,4 +1556,16 @@ async function shellStaysInProject(projectPath: string, args: unknown): Promise<
         if (!scope.inside) return false;
     }
     return true;
+}
+
+/** Every string a call names as a path, whatever the vendor calls the argument. */
+function afkNamedPaths(args: unknown): string[] {
+    if (args === null || typeof args !== "object" || Array.isArray(args)) return [];
+    const out: string[] = [];
+    for (const [name, value] of Object.entries(args as Record<string, unknown>)) {
+        if (!AFK_PATH_ARGUMENTS.has(name)) continue;
+        for (const item of Array.isArray(value) ? value : [value])
+            if (typeof item === "string") out.push(item);
+    }
+    return out;
 }

@@ -1653,7 +1653,8 @@ describe("Orkest AFK harmless calls (GHO-241.1)", () => {
                 textTurn("Stopping."),
             ]),
         );
-        for (let waited = 0; agency.run.state === "running" && waited < 90_000; waited += 500) {
+        const settled = () => ["proposed", "declined", "failed"].includes(agency.run.state);
+        for (let waited = 0; !settled() && waited < 120_000; waited += 500) {
             await new Promise((resolve) => setTimeout(resolve, 500));
         }
         const asked = agency
