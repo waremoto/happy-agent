@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, realpath, rmdir, symlink } from "node:fs/promises";
+import { hostname, userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 
@@ -32,6 +33,7 @@ import {
     type AfkRun,
     type OrkestAfkEndpoint,
 } from "./impl/OrkestAfkClient.js";
+import { scanContainerFit } from "./impl/OrkestAfkContainerFit.js";
 import {
     acquireOrkestAfkProjectLock,
     projectPathsResolveInside,
@@ -54,6 +56,10 @@ const PROGRESS_MS = 5_000;
 const DECLINE_GRACE_MS = 60_000;
 const SUMMARY_LIMIT = 4_000;
 const PREVIEW_LIMIT = 4_000;
+/** GHO-240 — the start card's content stays under Father's limit for an approval detail (16 000 UTF-8 bytes). */
+const START_DETAIL_LIMIT = 15_000;
+/** GHO-240 — why "Move to a container" cannot be chosen yet. */
+export const AFK_NO_CONTAINER_PLACE = "No container place yet: roadmap m2-afk-vm";
 
 /**
  * Tools that only read; they run without asking when what they read is inside the run's folder
@@ -167,6 +173,20 @@ interface HeldRun {
     deadlineExpired: boolean;
     deadlineTimer?: ReturnType<typeof setTimeout>;
     deadlineStop?: Promise<void>;
+    /** GHO-240 — set once a person approved the start card: the run works directly on this host. */
+    placement?: "host";
+    startApproval?: {
+        key: string;
+        approvalId: string | null;
+        policyRevision: string;
+        answeredBy: string | null;
+        answeredAt: string | null;
+    };
+    /** GHO-240 — a person chose "Don't run" on the start card. */
+    startDeclined?: boolean;
+    /** GHO-240 — the start (card, then brief) still to do, and the attempt in flight; the owner loop never waits on it. */
+    pendingStart?: (() => Promise<void>) | undefined;
+    starting?: Promise<void> | undefined;
 }
 
 /**
@@ -380,6 +400,7 @@ export class OrkestAfkModule implements AgentModule {
         for (const held of this.#held.values()) {
             try {
                 if (held.ending !== undefined) continue;
+                this.#kickStart(held);
                 if (this.#deadlineReached(held)) {
                     await this.#expireDeadline(held);
                     continue;
@@ -446,6 +467,18 @@ export class OrkestAfkModule implements AgentModule {
                 await this.#expireDeadline(held);
                 return;
             }
+            if (this.#hostRun(held)) {
+                if (held.project?.hostAllowed !== true) {
+                    await this.#end(held, "failed", "host_not_allowed");
+                    return;
+                }
+                this.#beginStart(held, async () => {
+                    if (!(await this.#askStart(ctx, held, run))) return;
+                    await this.#sendBrief(ctx, held, mode, run);
+                    await this.#progress(held, "Started", true);
+                });
+                return;
+            }
             await this.#sendBrief(ctx, held, mode, run);
             await this.#progress(held, "Started", true);
         } finally {
@@ -499,23 +532,178 @@ export class OrkestAfkModule implements AgentModule {
                 await this.#expireDeadline(held);
                 return held;
             }
-            const brief = await this.#sendBrief(ctx, held, mode, run);
-            if (brief === "existing") {
-                await this.#send(
-                    ctx,
-                    held,
-                    mode,
-                    "This Orkest worker restarted. Any tool call that was in flight when it stopped did not run. Continue the work item from where you stopped; when you are done, reply with a short summary of what you changed.",
-                    afkDerivedId("m", `${run.runId}:resume:${lease.fence}`),
-                );
-                await this.#progress(held, "Resumed after a worker restart", true);
-            } else {
-                await this.#progress(held, "Started", true);
+            const resume = async () => {
+                const brief = await this.#sendBrief(ctx, held, mode, run);
+                if (brief === "existing") {
+                    await this.#send(
+                        ctx,
+                        held,
+                        mode,
+                        "This Orkest worker restarted. Any tool call that was in flight when it stopped did not run. Continue the work item from where you stopped; when you are done, reply with a short summary of what you changed.",
+                        afkDerivedId("m", `${run.runId}:resume:${lease.fence}`),
+                    );
+                    await this.#progress(held, "Resumed after a worker restart", true);
+                } else {
+                    await this.#progress(held, "Started", true);
+                }
+            };
+            if (this.#hostRun(held)) {
+                if (held.project?.hostAllowed !== true) {
+                    await this.#end(held, "failed", "host_not_allowed");
+                    return held;
+                }
+                // The start card's key is stable for the run and its policy revision: a card answered before the
+                // restart comes back with the replayed ask, and nobody is asked twice.
+                this.#beginStart(held, async () => {
+                    if (!(await this.#askStart(ctx, held, run))) return;
+                    await resume();
+                });
+                return held;
             }
+            await resume();
             return held;
         } finally {
             if (!transferred) await releaseLock?.();
         }
+    }
+
+    // ---- the start card (GHO-240, Orkest D-85) ---------------------------------------------------------------
+
+    /** A run of a mapped project works directly on this host, so it asks its start card first. */
+    #hostRun(held: HeldRun): boolean {
+        return held.project !== undefined && held.project.policyRevision !== "";
+    }
+
+    #beginStart(held: HeldRun, body: () => Promise<void>): void {
+        held.pendingStart = body;
+        this.#kickStart(held);
+    }
+
+    /** Runs the pending start once at a time; a failure (Orkest away) is retried by the next tick. */
+    #kickStart(held: HeldRun): void {
+        const body = held.pendingStart;
+        if (body === undefined || held.starting !== undefined || held.ending !== undefined) return;
+        held.starting = body()
+            .then(() => {
+                held.pendingStart = undefined;
+            })
+            .catch((error: unknown) => {
+                if (isAbortedError(error) || this.#stop.signal.aborted) return;
+                this.#lastError = error instanceof Error ? error.message : String(error);
+            })
+            .finally(() => {
+                held.starting = undefined;
+            });
+    }
+
+    /** What the start card shows: where the run works, what runs unasked, what still asks, and the container fit. */
+    async #startDetail(held: HeldRun, run: AfkRun): Promise<Record<string, unknown>> {
+        const project = held.project!;
+        let fit: Record<string, unknown>;
+        try {
+            fit = { ...(await scanContainerFit(project.path)) };
+        } catch (error) {
+            fit = {
+                level: "unknown",
+                error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+            };
+        }
+        let user = "";
+        try {
+            user = userInfo().username;
+        } catch {
+            // No user name: the card leaves it out.
+        }
+        const detail: Record<string, unknown> = {
+            place: "host",
+            host: hostname(),
+            user,
+            folder: project.path,
+            sandbox:
+                process.platform === "win32"
+                    ? "Happy's Windows shell sandbox"
+                    : "Happy's shell sandbox",
+            run: { title: run.title, workLabel: run.workLabel },
+            policyRevision: project.policyRevision,
+            ...(project.policyRole === undefined ? {} : { policyRole: project.policyRole }),
+            runsUnasked: [...project.allowedRules].slice(0, 40),
+            denied: [...project.deniedRules].slice(0, 40),
+            stillAsks: [
+                "Secrets",
+                "Paths outside the project folder",
+                "dangerouslyDisableSandbox",
+                "Protected files: .git, .claude, CLAUDE.md, AGENTS.md and the lock file",
+                "Any action the trusted policy does not allow",
+            ],
+            fit,
+            container: { available: false, reason: AFK_NO_CONTAINER_PLACE },
+        };
+        // Father keeps at most 16 000 bytes: a long fit report loses its last findings first, never the rest.
+        const findings = Array.isArray(fit.findings) ? [...(fit.findings as unknown[])] : [];
+        while (
+            Buffer.byteLength(JSON.stringify(detail)) > START_DETAIL_LIMIT &&
+            findings.length > 0
+        ) {
+            findings.pop();
+            detail.fit = { ...fit, findings: [...findings], truncated: true };
+        }
+        return detail;
+    }
+
+    /**
+     * Asks the start card once and waits for it without holding up the owner loop. True when a person chose
+     * "Run on the host"; on "Don't run" the run ends declined (`start_declined`) before any brief.
+     */
+    async #askStart(ctx: Context, held: HeldRun, run: AfkRun): Promise<boolean> {
+        const client = this.#client;
+        if (client === undefined) throw new Error("The Orkest owner is not running.");
+        const project = held.project!;
+        const key = `placement:start:${project.policyRevision}`;
+        const host = hostname();
+        let approval = await client.requestApproval(held.runId, held.fence, {
+            key,
+            tool: "placement",
+            kind: "placement",
+            summary: `${run.workLabel} will work directly on ${host}`,
+            reason: "An unattended run on the host asks once at its start (Orkest D-85); a container needs no approval.",
+            inputSha256: createHash("sha256")
+                .update(stableJson({ key, folder: project.path, runId: held.runId }))
+                .digest("hex"),
+            inputPreview: "",
+            detail: await this.#startDetail(held, run),
+        });
+        if (approval === undefined) return false;
+        if (approval.state === "pending") {
+            await this.#progress(held, "Waiting for the start card", true);
+            approval = await this.#awaitAnswer(ctx, client, held, key);
+            if (approval === undefined) return false;
+        }
+        held.approvals.set(key, {
+            key,
+            tool: "placement",
+            state: approval.state,
+            answeredBy: approval.answeredBy ?? null,
+        });
+        if (approval.state === "approved") {
+            held.placement = "host";
+            held.startApproval = {
+                key,
+                approvalId: approval.approvalId ?? null,
+                policyRevision: project.policyRevision,
+                answeredBy: approval.answeredBy ?? null,
+                answeredAt: approval.answeredAt ?? null,
+            };
+            await this.#progress(
+                held,
+                `Start approved by ${approval.answeredBy ?? "a person"}: working directly on ${host}`,
+                true,
+            );
+            return true;
+        }
+        held.startDeclined = true;
+        held.declinedAt = Date.now();
+        await this.#end(held, "declined");
+        return false;
     }
 
     async #project(
@@ -728,7 +916,7 @@ export class OrkestAfkModule implements AgentModule {
             run.brief,
             run.projectId == null
                 ? "You are working unattended in this task's folder. Reading files inside this task's folder runs directly; every other action, reading elsewhere included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed."
-                : "You are working unattended in this project's folder. Actions the project's trusted policy allows inside this folder run directly; every other action, anything outside this folder included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed.",
+                : `${held.startApproval === undefined ? "You are working unattended in this project's folder." : `You are working unattended directly on this host (${hostname()}), in this project's folder; ${held.startApproval.answeredBy ?? "a person"} approved that at the start of this run.`} Actions the project's trusted policy allows inside this folder run directly; every other action, anything outside this folder included, waits for a person to approve it in Orkest, and a declined action must not be retried or worked around. When you are done, reply with a short summary of what you changed.`,
         ]
             .filter((part) => part.trim().length > 0)
             .join("\n\n")
@@ -883,6 +1071,8 @@ export class OrkestAfkModule implements AgentModule {
         if (
             AFK_SHELL_TOOLS.has(tool) &&
             held.project !== undefined &&
+            // GHO-240 (D-85): a bare shell rule counts only after the start card, for the revision it approved.
+            held.startApproval?.policyRevision === held.project.policyRevision &&
             !dangerousWrite &&
             projectRuleDecision(held.project.allowedRules, tool) &&
             (await shellStaysInProject(held.project.path, call.arguments))
@@ -1071,7 +1261,9 @@ export class OrkestAfkModule implements AgentModule {
             outcome === "proposed"
                 ? "Finished; proposed for review"
                 : outcome === "declined"
-                  ? "Ended: a person declined an action"
+                  ? held.startDeclined === true
+                      ? "Ended: a person chose not to run it on the host"
+                      : "Ended: a person declined an action"
                   : outcome === "stopped"
                     ? "Stopped by a person"
                     : "Failed",
@@ -1090,7 +1282,10 @@ export class OrkestAfkModule implements AgentModule {
             outcome === "proposed"
                 ? { kind: "proposed" }
                 : outcome === "declined"
-                  ? { kind: "declined", reason: "approval_denied" }
+                  ? {
+                        kind: "declined",
+                        reason: held.startDeclined === true ? "start_declined" : "approval_denied",
+                    }
                   : outcome === "stopped"
                     ? { kind: "declined", reason: "stopped_by_person" }
                     : { kind: "failed", reason: (error ?? "failed").slice(0, 200) };
@@ -1109,6 +1304,13 @@ export class OrkestAfkModule implements AgentModule {
             toolCalls: held.toolCalls.map((call) => ({ ...call })),
             approvals: [...held.approvals.values()].map((approval) => ({ ...approval })),
             turns: held.turns,
+            ...(held.placement === undefined
+                ? {}
+                : {
+                      placement: held.placement,
+                      host: hostname(),
+                      startApproval: { ...held.startApproval },
+                  }),
         };
     }
 

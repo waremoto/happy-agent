@@ -60,6 +60,8 @@ export const afkApprovalSchema = Type.Object({
         Type.Literal("cancelled"),
     ]),
     answeredBy: Type.Optional(nullableString),
+    approvalId: Type.Optional(Type.String()),
+    answeredAt: Type.Optional(nullableString),
 });
 export type AfkApproval = Static<typeof afkApprovalSchema>;
 
@@ -71,12 +73,19 @@ export interface AfkApprovalRequest {
     readonly reason: string;
     readonly inputSha256: string;
     readonly inputPreview: string;
+    /** GHO-240 — "placement" for a host run's start card; absent for a gated call. */
+    readonly kind?: "tool" | "placement";
+    /** GHO-240 — the start card's content, a JSON object. */
+    readonly detail?: Record<string, unknown>;
 }
 
 /** How a run ends, in the shape Father's complete endpoint takes. */
 export type AfkCompletion =
     | { readonly kind: "proposed" }
-    | { readonly kind: "declined"; readonly reason: "approval_denied" | "stopped_by_person" }
+    | {
+          readonly kind: "declined";
+          readonly reason: "approval_denied" | "stopped_by_person" | "start_declined";
+      }
     | { readonly kind: "failed"; readonly reason: string };
 
 /**

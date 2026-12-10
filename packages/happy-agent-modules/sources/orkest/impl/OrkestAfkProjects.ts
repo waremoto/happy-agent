@@ -14,6 +14,9 @@ export interface OrkestAfkProject {
     readonly allowedRules: readonly string[];
     readonly deniedRules: readonly string[];
     readonly lockPath: string;
+    /** GHO-240 (D-85) — the operator's grant that this project may run directly on this host (`"host": "allowed"`). */
+    readonly hostAllowed?: boolean;
+    readonly policyRole?: string;
 }
 
 export type OrkestAfkProjectLockRelease = (() => Promise<void>) & {
@@ -24,6 +27,8 @@ interface ProjectEntry {
     readonly path: string;
     readonly policyRevision: string;
     readonly policyRole?: string;
+    /** GHO-240 — only "allowed" lets a run of this project work on the host; absent means not allowed. */
+    readonly host?: string;
 }
 
 interface ProjectFile {
@@ -193,6 +198,8 @@ export async function resolveOrkestAfkProject(
         allowedRules,
         deniedRules,
         lockPath,
+        hostAllowed: entry.host === "allowed",
+        ...(entry.policyRole === undefined ? {} : { policyRole: entry.policyRole }),
     };
 }
 
