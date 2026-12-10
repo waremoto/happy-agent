@@ -1691,6 +1691,91 @@ describe("Orkest AFK harmless calls (GHO-241.1)", () => {
     }, 90_000);
 });
 
+/**
+ * GHO-241.6 — operator 2026-12-10: "approval actually let that one action through". An approved ask runs that exact
+ * call once, even outside the project's confinement; a repeat asks again, and a path that hides an escape is still refused.
+ */
+describe("Orkest AFK approval runs the call (GHO-241.6)", () => {
+    const call = (id: string, tool: string, args: Record<string, unknown>) => () =>
+        (async function* () {
+            yield* toolCallTurn(id, tool, JSON.stringify(args));
+        })();
+    const settle = async (agency: { run: { state: string } }) => {
+        for (let waited = 0; waited < 120_000; waited += 500) {
+            if (["proposed", "declined", "failed"].includes(agency.run.state)) return;
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+    };
+
+    it("approved: a mapped run's approved read outside the project runs (the AFK-57 shape)", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1", autoAnswer: "approved" });
+        const project = await mappedProject({ files: { "notes.txt": "inside" } });
+        const outside = await mkdtemp(join(tmpdir(), "happy-afk-outside-"));
+        cleanups.push(async () => await rm(outside, { recursive: true, force: true }));
+        await writeFile(join(outside, "win.ini"), "[fonts]");
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                call("callout1", "Read", { file_path: join(outside, "win.ini") }),
+                textTurn("Done."),
+            ]),
+        );
+        await settle(agency);
+        expect(agency.toolAsks(), JSON.stringify(agency.receipts())).toHaveLength(1);
+        expect(agency.progress()).not.toContain(
+            "Blocked outside the supported project scope: Read",
+        );
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: "Read", decision: "approved" }),
+        ]);
+    }, 150_000);
+
+    it("approved: a mapped run's approved shell call that is neither a read nor a write runs", async () => {
+        const shell = process.platform === "win32" ? "PowerShell" : "Bash";
+        const agency = await fakeAfkAgency({ projectId: "film-1", autoAnswer: "approved" });
+        const project = await mappedProject({ files: { "notes.txt": "inside" } });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                call("callver1", shell, { command: "git --version" }),
+                textTurn("Done."),
+            ]),
+        );
+        await settle(agency);
+        expect(agency.toolAsks(), JSON.stringify(agency.receipts())).toHaveLength(1);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: shell, decision: "approved" }),
+        ]);
+    }, 150_000);
+
+    it("approved: the same call a second time asks again (an approval is spent once)", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1", autoAnswer: "approved" });
+        const project = await mappedProject({ files: { "notes.txt": "inside" } });
+        const outside = await mkdtemp(join(tmpdir(), "happy-afk-outside-"));
+        cleanups.push(async () => await rm(outside, { recursive: true, force: true }));
+        await writeFile(join(outside, "win.ini"), "[fonts]");
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                call("callout1", "Read", { file_path: join(outside, "win.ini") }),
+                call("callout2", "Read", { file_path: join(outside, "win.ini") }),
+                textTurn("Done."),
+            ]),
+        );
+        await settle(agency);
+        const keys = agency.toolAsks().map((c) => (c.body as { key: string }).key);
+        expect(keys, JSON.stringify(agency.receipts())).toHaveLength(2);
+        expect(new Set(keys).size).toBe(2);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: "Read", decision: "approved" }),
+            expect.objectContaining({ tool: "Read", decision: "approved" }),
+        ]);
+    }, 150_000);
+});
+
 /** GHO-241.2 — the ask in plain words. */
 describe("Orkest AFK ask wording (GHO-241.2)", () => {
     it("ask wording: the summary says what the run wants, in plain words", () => {
