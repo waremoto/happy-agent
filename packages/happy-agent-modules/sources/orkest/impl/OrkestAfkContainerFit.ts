@@ -134,20 +134,209 @@ export async function scanContainerFit(
     projectPath: string,
     now: () => Date = () => new Date(),
 ): Promise<ContainerFitReport> {
-    // GHO-240.2.1 red: the contract without the scan.
     const headCommit = (await git(projectPath, ["rev-parse", "HEAD"])).trim();
-    void tree;
-    void show;
-    void lineOf;
-    void envKeys;
-    void mb;
+    const entries = await tree(projectPath);
+    const paths = new Set(entries.map((e) => e.path));
+    const findings: ContainerFitFinding[] = [];
+    const add = (
+        group: ContainerFitGroup,
+        kind: ContainerFitKind,
+        text: string,
+        evidence: string,
+    ) => {
+        if (!findings.some((f) => f.group === group && f.text === text))
+            findings.push({ group, kind, text, evidence });
+    };
+    const byBase = (re: RegExp) => entries.filter((e) => re.test(e.path));
+
+    // ---- OS and tools ------------------------------------------------------------------------------------------
+    for (const image of byBase(/(^|\/)(Dockerfile|\.devcontainer\/devcontainer\.json)$/)) {
+        add("os", "note", "A container image is described in the repository", image.path);
+    }
+    if (paths.has("ProjectSettings/ProjectVersion.txt")) {
+        const version = /m_EditorVersion:\s*(\S+)/.exec(
+            (await show(projectPath, "ProjectSettings/ProjectVersion.txt")) ?? "",
+        )?.[1];
+        add(
+            "os",
+            "blocker",
+            `Unity${version ? ` ${version}` : ""} needs Windows or a licensed editor`,
+            "ProjectSettings/ProjectVersion.txt",
+        );
+    }
+    for (const unreal of byBase(/\.uproject$/))
+        add("os", "blocker", "Unreal Engine project", unreal.path);
+    for (const project of byBase(/\.csproj$/).slice(0, 50)) {
+        const text = (await show(projectPath, project.path)) ?? "";
+        const m = /<TargetFrameworks?>([^<]*(net4\d*|-windows)[^<]*)<\/TargetFrameworks?>/i.exec(
+            text,
+        );
+        if (m)
+            add(
+                "os",
+                "blocker",
+                `.NET target ${m[1]} runs on Windows only`,
+                `${project.path}:${lineOf(text, m.index)}`,
+            );
+    }
+    if (paths.has("global.json"))
+        add("os", "note", ".NET SDK pinned by global.json (cross-platform)", "global.json");
+    const toolchains: Array<[string, string]> = [
+        ["pnpm-lock.yaml", "Node with pnpm"],
+        ["package-lock.json", "Node with npm"],
+        ["yarn.lock", "Node with yarn"],
+        ["pyproject.toml", "Python"],
+        ["requirements.txt", "Python"],
+        ["go.mod", "Go"],
+        ["Cargo.toml", "Rust"],
+    ];
+    for (const [file, label] of toolchains)
+        if (paths.has(file)) add("os", "note", `${label} (Linux-ready toolchain)`, file);
+
+    const scriptFiles = ["package.json", "Makefile"].filter((p) => paths.has(p));
+    for (const file of scriptFiles) {
+        const text = (await show(projectPath, file)) ?? "";
+        const win = /\b[\w./-]+\.(bat|cmd)\b/i.exec(text);
+        if (win)
+            add(
+                "os",
+                "blocker",
+                `Windows batch script ${win[0]} in the build`,
+                `${file}:${lineOf(text, win.index)}`,
+            );
+        const ps = /\b(pwsh|powershell(\.exe)?)\b|\b[\w./-]+\.ps1\b/i.exec(text);
+        if (ps)
+            add(
+                "os",
+                "setup",
+                `PowerShell in the build (${ps[0]}): the image needs pwsh`,
+                `${file}:${lineOf(text, ps.index)}`,
+            );
+        const abs = /(?<![\w/])[A-Za-z]:[\\/][^\s"']*/.exec(text);
+        if (abs)
+            add(
+                "os",
+                "blocker",
+                `Absolute Windows path ${abs[0]} in the build`,
+                `${file}:${lineOf(text, abs.index)}`,
+            );
+    }
+    const gpuFiles = byBase(
+        /(^|\/)(requirements[^/]*\.txt|pyproject\.toml|environment\.ya?ml|(docker-)?compose[^/]*\.ya?ml)$/,
+    );
+    for (const file of gpuFiles.slice(0, 50)) {
+        const text = (await show(projectPath, file.path)) ?? "";
+        const gpu = /(torch[^\n]*\+cu\d+|--extra-index-url[^\n]*\/cu\d+|nvidia|cuda)/i.exec(text);
+        if (gpu)
+            add("os", "blocker", "Needs a GPU (CUDA)", `${file.path}:${lineOf(text, gpu.index)}`);
+    }
+
+    // ---- Size ---------------------------------------------------------------------------------------------------
+    const sizeBytes = entries.reduce((sum, e) => sum + e.size, 0);
+    const largest = [...entries].sort((a, b) => b.size - a.size)[0];
+    add(
+        "size",
+        sizeBytes > LARGE_BYTES ? "setup" : "note",
+        `${mb(sizeBytes)} in ${entries.length} tracked files${largest ? `; largest ${largest.path} (${mb(largest.size)})` : ""}`,
+        "git ls-tree HEAD",
+    );
+    const attributes = paths.has(".gitattributes")
+        ? ((await show(projectPath, ".gitattributes")) ?? "")
+        : "";
+    const lfs = /filter=lfs/.exec(attributes);
+    if (lfs)
+        add(
+            "size",
+            "setup",
+            "Git LFS files: the clone needs LFS",
+            `.gitattributes:${lineOf(attributes, lfs.index)}`,
+        );
+
+    // ---- Services and secrets -----------------------------------------------------------------------------------
+    for (const compose of byBase(/(^|\/)(docker-)?compose[^/]*\.ya?ml$/)) {
+        add(
+            "services",
+            "setup",
+            `Compose services (${compose.path}) must be reachable or started beside the run`,
+            compose.path,
+        );
+    }
+    for (const example of byBase(/(^|\/)\.env\.(example|sample)$/)) {
+        const text = (await show(projectPath, example.path)) ?? "";
+        for (const { key, line } of envKeys(text)) {
+            if (SERVICE_ENV.test(key))
+                add(
+                    "services",
+                    "setup",
+                    `Reaches a service through ${key}`,
+                    `${example.path}:${line}`,
+                );
+            else if (SECRET_ENV.test(key))
+                add("secrets", "setup", `Needs the secret ${key}`, `${example.path}:${line}`);
+        }
+    }
+    const settings = paths.has(".claude/settings.json")
+        ? ((await show(projectPath, ".claude/settings.json")) ?? "")
+        : "";
+    try {
+        const env = (JSON.parse(settings || "{}") as { env?: Record<string, unknown> }).env ?? {};
+        for (const key of Object.keys(env)) {
+            if (SECRET_ENV.test(key))
+                add(
+                    "secrets",
+                    "setup",
+                    `Agent settings name the secret ${key}`,
+                    ".claude/settings.json",
+                );
+        }
+    } catch {
+        // An unreadable settings file says nothing about secrets.
+    }
+    const configs = entries
+        .filter((e) => CONFIG_FILE.test(e.path) && e.size <= MAX_READ)
+        .slice(0, MAX_CONFIG_FILES);
+    for (const file of configs) {
+        const text = (await show(projectPath, file.path)) ?? "";
+        const re = /(?:localhost|127\.0\.0\.1|host\.docker\.internal):(\d{2,5})/g;
+        for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+            const service = KNOWN_PORTS[m[1]!];
+            if (service)
+                add(
+                    "services",
+                    "setup",
+                    `Reaches ${service} on the host (port ${m[1]})`,
+                    `${file.path}:${lineOf(text, m.index)}`,
+                );
+        }
+        const secretFile = /infrastructure\/docker\/\.env|happy-afk-[\w-]+\/worker\.token/.exec(
+            text,
+        );
+        if (secretFile)
+            add(
+                "secrets",
+                "setup",
+                `Reads an operator secret file (${secretFile[0]})`,
+                `${file.path}:${lineOf(text, secretFile.index)}`,
+            );
+    }
+
+    if (!findings.some((f) => f.group === "services"))
+        add("services", "note", "No services found", "repository");
+    if (!findings.some((f) => f.group === "secrets"))
+        add("secrets", "note", "No secrets found", "repository");
+
+    const level: ContainerFitLevel = findings.some((f) => f.kind === "blocker")
+        ? "poor"
+        : findings.some((f) => f.kind === "setup")
+          ? "needs_setup"
+          : "good";
     return {
-        level: "good",
+        level,
         headCommit,
         scannedAt: now().toISOString(),
-        sizeBytes: 0,
-        files: 0,
-        findings: [],
-        recommendation: containerFitRecommendation("good", []),
+        sizeBytes,
+        files: entries.length,
+        findings,
+        recommendation: containerFitRecommendation(level, findings),
     };
 }
