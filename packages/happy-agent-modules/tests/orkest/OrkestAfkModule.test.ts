@@ -908,7 +908,10 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                 textTurn("Done."),
             ]),
         );
-        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        // A real sandboxed shell runs here; on a host with Happy's Windows sandbox set up it takes seconds.
+        for (let waited = 0; agency.run.state !== "proposed" && waited < 90_000; waited += 500) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
         expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
         const calls = (agency.receipts()[0]?.toolCalls ?? []) as Array<{ decision?: string }>;
         expect(calls[0], JSON.stringify(agency.receipts())).toMatchObject({
