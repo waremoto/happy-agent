@@ -22,6 +22,11 @@ export interface OrkestAfkEndpoint {
     readonly workRoot?: string;
     /** Optional repository; each run then works in its own `git worktree` of it. */
     readonly repo?: string;
+    /**
+     * GHO-242 (D-86) — `ORKEST_AFK_SINGLE_RUN`: the run file of a container place. The worker then works that one run
+     * with the launcher's lease and a run-scoped token, asks nobody, and exits when it ends.
+     */
+    readonly singleRun?: string;
 }
 
 const nullableString = Type.Union([Type.String(), Type.Null()]);

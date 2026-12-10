@@ -3754,6 +3754,7 @@ export class ConfigModule implements AgentModule {
         const repo = value("ORKEST_AFK_REPO");
         const tenant = value("ORKEST_AFK_TENANT");
         const projectsFile = value("ORKEST_AFK_PROJECTS_FILE");
+        const singleRun = value("ORKEST_AFK_SINGLE_RUN");
         return {
             url: url.replace(/\/+$/, ""),
             workerToken,
@@ -3761,6 +3762,7 @@ export class ConfigModule implements AgentModule {
             model,
             ...(tenant === undefined ? {} : { tenant }),
             ...(projectsFile === undefined ? {} : { projectsFile }),
+            ...(singleRun === undefined ? {} : { singleRun }),
             ...(workRoot === undefined ? {} : { workRoot }),
             ...(repo === undefined ? {} : { repo }),
         };

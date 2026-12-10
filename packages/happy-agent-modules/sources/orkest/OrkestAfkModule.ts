@@ -34,6 +34,7 @@ import {
     type OrkestAfkEndpoint,
 } from "./impl/OrkestAfkClient.js";
 import { scanContainerFit } from "./impl/OrkestAfkContainerFit.js";
+import { OrkestAfkSingleRunClient } from "./impl/OrkestAfkSingleRunClient.js";
 import {
     acquireOrkestAfkProjectLock,
     projectPathsResolveInside,
@@ -133,6 +134,15 @@ export function afkReadStaysInside(tool: string, directory: string, args: unknow
 }
 
 const execFileAsync = promisify(execFile);
+
+/** One git command in a folder, its trimmed output. */
+async function gitIn(path: string, ...args: string[]): Promise<string> {
+    const { stdout } = await execFileAsync("git", ["-C", path, ...args], {
+        timeout: 120_000,
+        windowsHide: true,
+    });
+    return stdout.toString().trim();
+}
 
 /**
  * GHO-241 — calls that never reach a person: waiting, and reading what an earlier shell call printed. They touch nothing
@@ -329,6 +339,9 @@ export class OrkestAfkModule implements AgentModule {
     readonly #stop = new AbortController();
     #agents: AgentSystemRef | undefined;
     #client: OrkestAfkClient | undefined;
+    /** GHO-242 (D-86) — set in a container place: one run from its run file, nobody asked, exit at its end. */
+    #singleRun: OrkestAfkSingleRunClient | undefined;
+    #singleRunBase: string | null = null;
     #root: Context | undefined;
     #loop: Promise<void> | undefined;
     #status: "disabled" | "refused" | "running" = "disabled";
@@ -397,6 +410,26 @@ export class OrkestAfkModule implements AgentModule {
                         ? this.#stop.signal
                         : AbortSignal.any([ctx.lifetime, this.#stop.signal]);
                 this.#root = withLifetime(root, lifetime);
+                if (endpoint.singleRun !== undefined) {
+                    // A container place: the launcher outside holds the lease and the sandbox is the container.
+                    this.#status = "running";
+                    const ownerCtx = this.#root;
+                    this.#loop = OrkestAfkSingleRunClient.load(endpoint, endpoint.singleRun).then(
+                        (client) => {
+                            this.#client = client;
+                            this.#singleRun = client;
+                            return this.#run(ownerCtx, client, endpoint, {
+                                ...mode,
+                                permissionMode: "full_access",
+                            });
+                        },
+                        (error: unknown) => {
+                            this.#status = "refused";
+                            this.#lastError = `ORKEST_AFK_SINGLE_RUN: ${error instanceof Error ? error.message : String(error)}`;
+                        },
+                    );
+                    return;
+                }
                 this.#client = new OrkestAfkClient(endpoint);
                 this.#status = "running";
                 this.#loop = this.#run(this.#root, this.#client, endpoint, mode);
@@ -557,8 +590,14 @@ export class OrkestAfkModule implements AgentModule {
         intentId: string,
     ): Promise<void> {
         const project = await this.#project(endpoint, run);
+        // A container's clone is its own: no other worker shares it, so it takes no project lock.
         const releaseLock =
-            project === undefined ? undefined : await acquireOrkestAfkProjectLock(project.lockPath);
+            project === undefined || this.#singleRun !== undefined
+                ? undefined
+                : await acquireOrkestAfkProjectLock(project.lockPath);
+        if (this.#singleRun !== undefined && project !== undefined) {
+            this.#singleRunBase = await gitIn(project.path, "rev-parse", "HEAD");
+        }
         let transferred = false;
         try {
             const task = await this.#task(ctx, endpoint, mode, run, project);
@@ -690,7 +729,11 @@ export class OrkestAfkModule implements AgentModule {
 
     /** A run of a mapped project works directly on this host, so it asks its start card first. */
     #hostRun(held: HeldRun): boolean {
-        return held.project !== undefined && held.project.policyRevision !== "";
+        return (
+            this.#singleRun === undefined &&
+            held.project !== undefined &&
+            held.project.policyRevision !== ""
+        );
     }
 
     #beginStart(held: HeldRun, body: () => Promise<void>): void {
@@ -1158,6 +1201,12 @@ export class OrkestAfkModule implements AgentModule {
             held.toolCalls.push({ tool, inputSha256, decision: "denied" });
             return refusal("The trusted project settings deny this action. It did not run.");
         }
+        // GHO-242 (D-86) — in a container the box is the sandbox: past the deny rules, nothing asks a person.
+        if (this.#singleRun !== undefined) {
+            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            await this.#progress(held, `Running: ${tool}`);
+            return { type: "run" };
+        }
         const allowlisted =
             held.project !== undefined &&
             projectRuleDecision(held.project.allowedRules, tool) &&
@@ -1444,6 +1493,41 @@ export class OrkestAfkModule implements AgentModule {
         await client.complete(held.runId, held.fence, completion);
         this.#held.delete(held.runId);
         await held.releaseProjectLock?.();
+        if (this.#singleRun !== undefined) await this.#endSingleRun(held, outcome, error);
+    }
+
+    /**
+     * GHO-242 (D-86) — the end of a container run: work the agent left uncommitted becomes one commit on the clone, the
+     * result goes next to the run file for the launcher, and the process ends (the container stops with it).
+     */
+    async #endSingleRun(held: HeldRun, outcome: Outcome, error: string | undefined): Promise<void> {
+        const client = this.#singleRun!;
+        let head: string | null = null;
+        const path = held.project?.path;
+        if (path !== undefined) {
+            await gitIn(path, "add", "-A");
+            if ((await gitIn(path, "status", "--porcelain")) !== "") {
+                await gitIn(
+                    path,
+                    "-c",
+                    "user.name=Orkest",
+                    "-c",
+                    "user.email=orkest@localhost.invalid",
+                    "commit",
+                    "-qm",
+                    `${held.workLabel}: work left uncommitted when the run ended`,
+                );
+            }
+            head = await gitIn(path, "rev-parse", "HEAD");
+        }
+        await client.writeResult({
+            runId: held.runId,
+            outcome,
+            reason: error ?? null,
+            base: this.#singleRunBase,
+            head,
+        });
+        process.exit(0);
     }
 
     #receipt(held: HeldRun, outcome: Outcome): Record<string, unknown> {
@@ -1456,13 +1540,15 @@ export class OrkestAfkModule implements AgentModule {
             toolCalls: held.toolCalls.map((call) => ({ ...call })),
             approvals: [...held.approvals.values()].map((approval) => ({ ...approval })),
             turns: held.turns,
-            ...(held.placement === undefined
-                ? {}
-                : {
-                      placement: held.placement,
-                      host: hostname(),
-                      startApproval: { ...held.startApproval },
-                  }),
+            ...(this.#singleRun !== undefined
+                ? { placement: "container" }
+                : held.placement === undefined
+                  ? {}
+                  : {
+                        placement: held.placement,
+                        host: hostname(),
+                        startApproval: { ...held.startApproval },
+                    }),
         };
     }
 
