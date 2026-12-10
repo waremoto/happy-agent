@@ -286,6 +286,8 @@ interface HeldRun {
     lastText: string;
     /** GHO-241 — what the agent said just before its next call; read once, by that call's ask. */
     intent: string;
+    /** GHO-241.6 — approval keys already used to run a call: an approval lets one call through, once. */
+    readonly spentApprovals: Set<string>;
     deadlineAt?: number;
     deadlineExpired: boolean;
     deadlineTimer?: ReturnType<typeof setTimeout>;
@@ -868,6 +870,7 @@ export class OrkestAfkModule implements AgentModule {
             receiptPublished: false,
             toolCalls: [],
             approvals: new Map(),
+            spentApprovals: new Set(),
             turns: 0,
             text: "",
             lastText: "",
@@ -1231,7 +1234,10 @@ export class OrkestAfkModule implements AgentModule {
         const client = this.#client;
         if (client === undefined)
             return refusal("The Orkest owner is not running; the action did not run.");
-        const key = `${tool}:${inputSha256.slice(0, 32)}`;
+        // GHO-241.6 — the same call again is a new ask: an approval is spent by the one call it let through.
+        const baseKey = `${tool}:${inputSha256.slice(0, 32)}`;
+        let key = baseKey;
+        for (let repeat = 2; held.spentApprovals.has(key); repeat++) key = `${baseKey}#${repeat}`;
         // GHO-241 — one plain line, and the agent's own words as the reason; the exact call stays in inputPreview.
         const summary = afkAskSummary(held.workLabel, tool, call.arguments);
         let approval = await client.requestApproval(held.runId, held.fence, {
@@ -1274,6 +1280,15 @@ export class OrkestAfkModule implements AgentModule {
             const approvedPathCandidates = approvedPathScope?.paths.map((candidate) =>
                 relative(held.project!.path, candidate).replaceAll("\\", "/"),
             );
+            // GHO-241.6 — operator 2026-12-10: "approval actually let that one action through". The person saw this
+            // exact call, so it runs even outside the confinement. A path that reads as inside the project but
+            // resolves outside it (a junction escape) was not what the card showed, so it stays refused.
+            const hidesEscape =
+                held.project !== undefined &&
+                approvedPathScope !== undefined &&
+                approvedPathScope.paths.length > 0 &&
+                !approvedPathScope.inside &&
+                afkReadStaysInside(tool, held.project.path, call.arguments);
             const deniedAfterApproval =
                 held.project !== undefined &&
                 (projectRuleDecision(held.project.deniedRules, tool) ||
@@ -1291,9 +1306,7 @@ export class OrkestAfkModule implements AgentModule {
                 this.#deadlineReached(held) ||
                 (held.project !== undefined &&
                     (deniedAfterApproval ||
-                        approvedPathScope?.inside !== true ||
-                        (!["Write", "Edit"].includes(tool) && !AFK_READ_ONLY_TOOLS.has(tool)) ||
-                        dangerousWrite ||
+                        hidesEscape ||
                         ((tool === "Write" || tool === "Edit") &&
                             approvedPathCandidates?.some(projectPathIsProtected) === true)))
             ) {
@@ -1307,6 +1320,7 @@ export class OrkestAfkModule implements AgentModule {
                     "This approved action cannot be safely confined to the assigned project. It did not run.",
                 );
             }
+            held.spentApprovals.add(key);
             held.toolCalls.push({ tool, inputSha256, decision: "approved" });
             await this.#progress(held, `Approved: ${tool}`, true);
             return { type: "run" };
