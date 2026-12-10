@@ -26,7 +26,10 @@ import {
     OrkestAfkModule,
     afkDerivedId,
     afkFolderName,
+    afkAskSummary,
+    afkReadOnlyGit,
     afkReadStaysInside,
+    afkSecretPath,
     derivedId,
 } from "../../sources/orkest/index.js";
 import {
@@ -820,7 +823,8 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         expect(await realpath(task!.path)).not.toBe(await realpath(repo));
     }, 90_000);
 
-    it("asks before a confined read that the pinned project did not allow", async () => {
+    // GHO-241.1.1 — a read inside the project never asks (operator 2026-12-10: approval is rare).
+    it("reads inside the pinned project without asking, even when its policy lists no read rule", async () => {
         const agency = await fakeAfkAgency({ autoAnswer: "approved", projectId: "film-1" });
         const scratch = await mkdtemp(join(tmpdir(), "happy-afk-read-"));
         cleanups.push(async () => await rm(scratch, { recursive: true, force: true }));
@@ -876,8 +880,10 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         );
         await new Promise((resolve) => setTimeout(resolve, 5_000));
         expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
-        expect(agency.toolAsks()).toHaveLength(1);
-        expect(agency.progress()).toContain("Approved: Read");
+        expect(agency.toolAsks()).toHaveLength(0);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: "Read", decision: "ran" }),
+        ]);
     }, 90_000);
 
     it("runs a shell the pinned project allows by a bare rule, and still asks for one with secrets", async () => {
@@ -1557,4 +1563,198 @@ describe("Orkest AFK start card (GHO-240, D-85)", () => {
             expect.objectContaining({ tool: shell, decision: "ran" }),
         ]);
     }, 150_000);
+});
+
+/** GHO-241 — approval is rare: harmless calls never reach a person. */
+describe("Orkest AFK harmless calls (GHO-241.1)", () => {
+    it("harmless: read-only git is one plain status, diff, log or show and nothing else", () => {
+        for (const command of [
+            "git status",
+            "git status --short",
+            "git diff --stat",
+            "git diff HEAD~1 -- src/a.ts",
+            "git log --oneline -5",
+            "git show HEAD",
+        ]) {
+            expect(afkReadOnlyGit(command), command).toBe(true);
+        }
+        for (const command of [
+            "git push",
+            "git fetch",
+            "git status; rm -rf x",
+            "git status && curl https://example.invalid",
+            "git log | sh",
+            "git diff --output=out.txt",
+            "git diff --no-index /etc/passwd a",
+            "git diff --ext-diff",
+            "git -c core.pager=x log",
+            "git log ../other",
+            "git show /etc/passwd",
+            "git log $(whoami)",
+            "git status `id`",
+            "git status > out.txt",
+            "gitk",
+            "",
+        ]) {
+            expect(afkReadOnlyGit(command), command).toBe(false);
+        }
+    });
+
+    it("harmless: secret-shaped files are named as secrets", () => {
+        for (const path of [
+            ".env",
+            "config/.env.local",
+            "certs/site.pem",
+            "keys/id_rsa",
+            "a/b.key",
+            "secrets.json",
+        ]) {
+            expect(afkSecretPath(path), path).toBe(true);
+        }
+        for (const path of ["src/env.ts", "README.md", "keyboard.ts", "docs/secrets-handling.md"]) {
+            expect(afkSecretPath(path), path).toBe(false);
+        }
+    });
+
+    it("harmless: wait runs without asking anyone", async () => {
+        const agency = await fakeAfkAgency({ autoAnswer: "approved" });
+        const installation = await afkInstallation(agency.url);
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                toolCallTurn("callwait1", "wait", JSON.stringify({ duration: "1 second" })),
+                textTurn("Waited."),
+            ]),
+        );
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("proposed");
+        expect(agency.toolAsks()).toHaveLength(0);
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: "wait", decision: "ran" }),
+        ]);
+    }, 90_000);
+
+    it("harmless: a mapped run reads in-project files and runs git status unasked; a secret read and git push still ask", async () => {
+        const shell = process.platform === "win32" ? "PowerShell" : "Bash";
+        const agency = await fakeAfkAgency({ projectId: "film-1", autoAnswer: "denied" });
+        const project = await mappedProject({
+            files: { "notes.txt": "inside", ".env": "TOKEN=x" },
+        });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const call = (id: string, tool: string, args: Record<string, unknown>) => () =>
+            (async function* () {
+                yield* toolCallTurn(id, tool, JSON.stringify(args));
+            })();
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                call("callread1", "Read", { file_path: join(project.repo, "notes.txt") }),
+                call("callgit1", shell, { command: "git status --short" }),
+                call("callgit2", shell, { command: "git push origin HEAD" }),
+                textTurn("Stopping."),
+            ]),
+        );
+        for (let waited = 0; agency.run.state === "running" && waited < 90_000; waited += 500) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        const asked = agency
+            .toolAsks()
+            .map((c) => (c.body as { tool: string; inputPreview: string }).inputPreview);
+        expect(asked, JSON.stringify(agency.receipts())).toHaveLength(1);
+        expect(asked[0]).toContain("git push");
+        expect(agency.receipts()[0]?.toolCalls).toEqual([
+            expect.objectContaining({ tool: "Read", decision: "ran" }),
+            expect.objectContaining({ tool: shell, decision: "ran" }),
+            expect.objectContaining({ tool: shell, decision: "denied" }),
+        ]);
+    }, 150_000);
+
+    it("harmless: reading the project's .env still asks", async () => {
+        const agency = await fakeAfkAgency({ projectId: "film-1", autoAnswer: "approved" });
+        const project = await mappedProject({ files: { ".env": "TOKEN=x" } });
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        await afkHappy(
+            installation,
+            new ScriptedProvider([
+                () =>
+                    (async function* () {
+                        yield* toolCallTurn(
+                            "callenv1",
+                            "Read",
+                            JSON.stringify({ file_path: join(project.repo, ".env") }),
+                        );
+                    })(),
+                textTurn("Done."),
+            ]),
+        );
+        await expect.poll(() => agency.toolAsks().length, { timeout: 30_000 }).toBe(1);
+    }, 90_000);
+});
+
+/** GHO-241.2 — the ask in plain words. */
+describe("Orkest AFK ask wording (GHO-241.2)", () => {
+    it("ask wording: the summary says what the run wants, in plain words", () => {
+        expect(afkAskSummary("MM-206", "wait", { duration: "20 seconds" })).toBe(
+            "MM-206 wants to wait 20 seconds",
+        );
+        expect(afkAskSummary("MM-206", "wait_until", { at: "2026-12-10T10:00:00Z" })).toBe(
+            "MM-206 wants to wait until 2026-12-10T10:00:00Z",
+        );
+        expect(
+            afkAskSummary("MM-206", "Bash", {
+                command: "git push origin HEAD",
+                description: "Push the branch",
+            }),
+        ).toBe("MM-206 wants to push the branch");
+        expect(afkAskSummary("MM-206", "Bash", { command: "curl https://x.invalid" })).toBe(
+            "MM-206 wants to run `curl https://x.invalid`",
+        );
+        expect(afkAskSummary("MM-206", "Write", { file_path: "/tmp/out.txt", content: "x" })).toBe(
+            "MM-206 wants to write /tmp/out.txt",
+        );
+        expect(afkAskSummary("MM-206", "Edit", { file_path: "/tmp/a.ts" })).toBe(
+            "MM-206 wants to edit /tmp/a.ts",
+        );
+        expect(afkAskSummary("MM-206", "Read", { file_path: "/etc/hosts" })).toBe(
+            "MM-206 wants to read /etc/hosts",
+        );
+        expect(afkAskSummary("MM-206", "WebFetch", { url: "https://example.invalid/a" })).toBe(
+            "MM-206 wants to open https://example.invalid/a",
+        );
+        expect(afkAskSummary("MM-206", "send_bot_message", { text: "hi" })).toBe(
+            "MM-206 wants to use send_bot_message",
+        );
+        expect(
+            afkAskSummary("MM-206", "Bash", { command: "x".repeat(400) }).length,
+        ).toBeLessThanOrEqual(200);
+    });
+
+    it("ask wording: a gated call carries the plain summary and the agent's own words, never the policy sentence", async () => {
+        const agency = await fakeAfkAgency();
+        const installation = await afkInstallation(agency.url);
+        let started!: (runtime: HappyAgentRuntime) => void;
+        const ready = new Promise<HappyAgentRuntime>((resolve) => (started = resolve));
+        const workDir = workDirOf(ready);
+        const sayThenWrite: ScriptedTurn = () =>
+            (async function* () {
+                yield* textTurn("I will save the greeting so the check can find it.").filter(
+                    (event) => event.type !== "done",
+                );
+                const path = join(await workDir, "hello.txt");
+                yield* toolCallTurn(
+                    "callwrite1",
+                    "Write",
+                    JSON.stringify({ file_path: path, content: "hello" }),
+                );
+            })();
+        const runtime = await afkHappy(
+            installation,
+            new ScriptedProvider([sayThenWrite, textTurn("Done.")]),
+        );
+        started(runtime);
+        await expect.poll(() => agency.toolAsks().length, { timeout: 30_000 }).toBe(1);
+        const ask = agency.toolAsks()[0]!.body as { summary: string; reason: string };
+        expect(ask.summary).toMatch(/^WAR-9 wants to write .*hello\.txt$/);
+        expect(ask.reason).toBe("I will save the greeting so the check can find it.");
+        expect(ask.reason).not.toContain("needs a person's approval");
+    }, 90_000);
 });
