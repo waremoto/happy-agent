@@ -99,6 +99,8 @@ async function fakeAfkAgency(
         projectId?: string;
         additionalRuns?: Array<{ runId: string; intentId: string; projectId?: string }>;
         bounded?: { wallSeconds: number; maxAttempts: number; started?: boolean };
+        /** GHO-242 — how Father answers the park call (await-start); it parks the run unless a test says otherwise. */
+        parkStatus?: number;
     } = {},
 ) {
     const calls: Call[] = [];
@@ -208,6 +210,14 @@ async function fakeAfkAgency(
                         ["dispatched", "running"].includes(candidate.state),
                 ),
             );
+        }
+        const park = /^\/internal\/agency\/afk\/([^/]+)\/await-start$/.exec(path);
+        if (park && request.method === "POST") {
+            if (options.parkStatus !== undefined) return send(options.parkStatus, {});
+            if (!fenced() || !live()) return send(409, {});
+            targetRun.state = "awaiting_start";
+            targetRun.leaseHolder = null;
+            return send(200, { status: "Ok" });
         }
         const attempt = /^\/internal\/agency\/afk\/([^/]+)\/attempt$/.exec(path);
         if (attempt && request.method === "POST") {
@@ -1436,20 +1446,25 @@ describe("Orkest AFK start card (GHO-240, D-85)", () => {
         expect(await realpath(ask.detail.folder)).toBe(await realpath(project.repo));
         expect(ask.detail.policyRevision).toBe(project.policyRevision);
         expect(ask.detail.fit.level).toBe("good");
+        // GHO-242 — whether a container place exists is Orkest's to say when it shows the card.
         expect(ask.detail.container).toEqual({
-            available: false,
-            reason: "No container place yet: roadmap m2-afk-vm",
+            available: null,
+            reason: "Orkest shows whether a container place is available when it shows this card",
         });
         expect(ask.detail.stillAsks.length).toBeGreaterThan(0);
-        // Nothing reached the model while the card waits, and the lease is kept.
+        // GHO-242 — the run parks while the card waits: no lease, nothing reached the model.
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("awaiting_start");
+        expect(agency.run.leaseHolder).toBeNull();
+        expect(agency.of("/await-start")).toHaveLength(1);
         await new Promise((resolve) => setTimeout(resolve, 3_000));
         expect(await userTexts(runtime)).toHaveLength(0);
-        expect(agency.run.state).toBe("running");
         expect(agency.progress()).toContain("Waiting for the start card");
 
+        // "Run on the host": Father answers the card and hands the run back; the worker claims it again and starts.
         const [row] = [...agency.approvals.values()];
         row!.state = "approved";
         row!.answeredBy = "human-2";
+        agency.run.state = "dispatched";
         await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("proposed");
         const brief = (await userTexts(runtime)).join(" ");
         expect(brief).toContain("directly on this host");
@@ -1462,6 +1477,31 @@ describe("Orkest AFK start card (GHO-240, D-85)", () => {
                 answeredBy: "human-2",
             },
         });
+    }, 90_000);
+
+    it("start card: when Father cannot park the run, the worker keeps its lease and waits as before", async () => {
+        const agency = await fakeAfkAgency({
+            projectId: "film-1",
+            startAnswer: "pending",
+            parkStatus: 404,
+        });
+        const project = await mappedProject();
+        const installation = await afkInstallation(agency.url, { extra: project.extra });
+        const provider = new ScriptedProvider([textTurn("Done.")]);
+        const runtime = await afkHappy(installation, provider);
+
+        await expect.poll(() => agency.startAsks().length, { timeout: 30_000 }).toBe(1);
+        await expect.poll(() => agency.of("/await-start").length, { timeout: 30_000 }).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        expect(agency.run.state).toBe("running");
+        expect(agency.run.leaseHolder).not.toBeNull();
+        expect(await userTexts(runtime)).toHaveLength(0);
+
+        const [row] = [...agency.approvals.values()];
+        row!.state = "approved";
+        row!.answeredBy = "human-2";
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("proposed");
+        expect(agency.startAsks()).toHaveLength(1);
     }, 90_000);
 
     it("start card: Don't run ends the run declined as start_declined before any brief", async () => {
