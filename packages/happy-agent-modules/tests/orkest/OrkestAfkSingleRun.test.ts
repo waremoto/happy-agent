@@ -236,6 +236,10 @@ describe("Orkest AFK single run in a container (GHO-242.2.2, D-86)", () => {
             expect((call.body as { fence: number }).fence).toBe(3);
         }
         expect(father.progress()).toContain("Started");
+        // Every call that ran says what it ran, however close together.
+        expect(
+            father.progress().filter((line) => line.startsWith("Running: Write — ")),
+        ).toHaveLength(1);
 
         // The receipt stays in the container for the launcher to sign.
         const receipt = JSON.parse(await readFile(join(files.out, "receipt.json"), "utf8")) as {

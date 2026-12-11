@@ -248,6 +248,36 @@ export function afkAskSummary(workLabel: string, tool: string, args: unknown): s
     return line.length <= SUMMARY_MAX ? line : `${line.slice(0, SUMMARY_MAX - 1)}…`;
 }
 
+/**
+ * GHO-243 — one progress line per call that ran: the tool and what it runs. The ticket's chat lists these, so
+ * credentials written into a command are masked.
+ */
+export function afkProgressLine(tool: string, args: unknown): string {
+    const record =
+        args !== null && typeof args === "object" && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : {};
+    const text = (value: unknown): string =>
+        typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    const path = text(
+        record.file_path ?? record.path ?? record.notebook_path ?? record.absolute_path,
+    );
+    const shellArgument = AFK_ANY_SHELL.get(tool);
+    const pattern = text(record.pattern);
+    const detail =
+        shellArgument !== undefined
+            ? text(record.description).replace(/[.\s]+$/, "") || text(record[shellArgument])
+            : pattern
+              ? path
+                  ? `${pattern} in ${path}`
+                  : pattern
+              : path || text(record.url) || text(record.query);
+    const line = `Running: ${tool}${detail ? ` — ${detail}` : ""}`
+        .replace(/(bearer\s+)[^\s'"]+/gi, "$1***")
+        .replace(/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)(?!bearer)[^\s'";]+/gi, "$1***");
+    return line.length <= SUMMARY_MAX ? line : `${line.slice(0, SUMMARY_MAX - 1)}…`;
+}
+
 /** GHO-241 — the agent's own last words before a call, as the ask's reason: one paragraph, at most 300 characters. */
 function afkOwnWords(text: string): string {
     const paragraphs = text
@@ -1226,7 +1256,7 @@ export class OrkestAfkModule implements AgentModule {
         // GHO-242 (D-86) — in a container the box is the sandbox: past the deny rules, nothing asks a person.
         if (this.#singleRun !== undefined) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         const allowlisted =
@@ -1242,7 +1272,7 @@ export class OrkestAfkModule implements AgentModule {
             );
         if (AFK_HARMLESS_TOOLS.has(tool)) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         // GHO-241 — a read inside the project runs unasked unless a deny rule names it (above) or it is a secret.
@@ -1259,7 +1289,7 @@ export class OrkestAfkModule implements AgentModule {
                 : pathScope?.inside === true)
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         const dangerousWrite =
@@ -1277,7 +1307,7 @@ export class OrkestAfkModule implements AgentModule {
             (await shellStaysInProject(held.project?.path ?? held.directory, call.arguments))
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         if (
@@ -1286,7 +1316,7 @@ export class OrkestAfkModule implements AgentModule {
             (allowlisted || allowedByPath)
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         if (
@@ -1299,7 +1329,7 @@ export class OrkestAfkModule implements AgentModule {
             (await shellStaysInProject(held.project.path, call.arguments))
         ) {
             held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, `Running: ${tool}`);
+            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
         const client = this.#client;

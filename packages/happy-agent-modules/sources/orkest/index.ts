@@ -5,6 +5,7 @@ export {
     afkFolderName,
     afkReadStaysInside,
     afkAskSummary,
+    afkProgressLine,
     afkReadOnlyGit,
     afkSecretPath,
     AFK_HARMLESS_TOOLS,

@@ -27,6 +27,7 @@ import {
     afkDerivedId,
     afkFolderName,
     afkAskSummary,
+    afkProgressLine,
     afkReadOnlyGit,
     afkReadStaysInside,
     afkSecretPath,
@@ -1887,4 +1888,36 @@ describe("Orkest AFK ask wording (GHO-241.2)", () => {
         expect(ask.reason).toBe("I will save the greeting so the check can find it.");
         expect(ask.reason).not.toContain("needs a person's approval");
     }, 90_000);
+});
+
+/** GHO-243 — the progress line says what each call runs; the ticket's chat lists these lines. */
+describe("Orkest AFK progress wording (GHO-243)", () => {
+    it("progress wording: names the tool and what it runs, without credentials", () => {
+        expect(
+            afkProgressLine("Bash", { command: "npm test", description: "Run the tests." }),
+        ).toBe("Running: Bash — Run the tests");
+        expect(afkProgressLine("Bash", { command: "git  status\n --short" })).toBe(
+            "Running: Bash — git status --short",
+        );
+        expect(afkProgressLine("Write", { file_path: "/w/a.ts", content: "x" })).toBe(
+            "Running: Write — /w/a.ts",
+        );
+        expect(afkProgressLine("Grep", { pattern: "TODO", path: "/w" })).toBe(
+            "Running: Grep — TODO in /w",
+        );
+        expect(afkProgressLine("WebFetch", { url: "https://example.invalid/a" })).toBe(
+            "Running: WebFetch — https://example.invalid/a",
+        );
+        expect(afkProgressLine("send_bot_message", { text: "hi" })).toBe(
+            "Running: send_bot_message",
+        );
+        expect(
+            afkProgressLine("Bash", {
+                command: "curl -H 'Authorization: Bearer abc.def' x; API_KEY=sk-123 y",
+            }),
+        ).toBe("Running: Bash — curl -H 'Authorization: Bearer ***' x; API_KEY=*** y");
+        expect(afkProgressLine("Bash", { command: "x".repeat(400) }).length).toBeLessThanOrEqual(
+            200,
+        );
+    });
 });
