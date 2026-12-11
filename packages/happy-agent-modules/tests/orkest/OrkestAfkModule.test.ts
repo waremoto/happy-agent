@@ -1469,7 +1469,8 @@ describe("Orkest AFK start card (GHO-240, D-85)", () => {
         const brief = (await userTexts(runtime)).join(" ");
         expect(brief).toContain("directly on this host");
         expect(brief).toContain("human-2");
-        expect(agency.startAsks()).toHaveLength(1);
+        // The claim after the hand-back asked with the same key and got the stored answer: still one card.
+        expect(agency.approvals.size).toBe(1);
         expect(agency.receipts()[0]).toMatchObject({
             placement: "host",
             startApproval: {
@@ -1572,10 +1573,13 @@ describe("Orkest AFK start card (GHO-240, D-85)", () => {
         const installation = await afkInstallation(agency.url, { extra: project.extra });
         const first = await afkHappy(installation, new ScriptedProvider([hangingTurn()]));
         await expect.poll(() => agency.startAsks().length, { timeout: 30_000 }).toBe(1);
+        // GHO-242 — the first process parked the run while its card waited.
+        await expect.poll(() => agency.run.state, { timeout: 30_000 }).toBe("awaiting_start");
         await first.closeForTest();
         const [row] = [...agency.approvals.values()];
         row!.state = "approved";
         row!.answeredBy = "human-2";
+        agency.run.state = "dispatched";
 
         const shellTurn = () =>
             (async function* () {

@@ -60,7 +60,9 @@ const PREVIEW_LIMIT = 4_000;
 /** GHO-240 — the start card's content stays under Father's limit for an approval detail (16 000 UTF-8 bytes). */
 const START_DETAIL_LIMIT = 15_000;
 /** GHO-240 — why "Move to a container" cannot be chosen yet. */
-export const AFK_NO_CONTAINER_PLACE = "No container place yet: roadmap m2-afk-vm";
+/** GHO-242 — whether a container place exists is Orkest's to say when it shows the start card, not the worker's. */
+export const AFK_CONTAINER_SHOWN_BY_ORKEST =
+    "Orkest shows whether a container place is available when it shows this card";
 
 /**
  * Tools that only read; they run without asking when what they read is inside the run's folder
@@ -798,7 +800,7 @@ export class OrkestAfkModule implements AgentModule {
                 "Any action the trusted policy does not allow",
             ],
             fit,
-            container: { available: false, reason: AFK_NO_CONTAINER_PLACE },
+            container: { available: null, reason: AFK_CONTAINER_SHOWN_BY_ORKEST },
         };
         // Father keeps at most 16 000 bytes: a long fit report loses its last findings first, never the rest.
         const findings = Array.isArray(fit.findings) ? [...(fit.findings as unknown[])] : [];
@@ -837,6 +839,10 @@ export class OrkestAfkModule implements AgentModule {
         if (approval === undefined) return false;
         if (approval.state === "pending") {
             await this.#progress(held, "Waiting for the start card", true);
+            // GHO-242 — park the run while a person decides: no lease, no project lock. Father hands it back once the
+            // card is answered (on the host: this worker claims it again and finds the answer; in a container: the
+            // container place takes it). A Father that cannot park it leaves the run here, waiting as before.
+            if (await this.#park(client, held)) return false;
             approval = await this.#awaitAnswer(ctx, client, held, key);
             if (approval === undefined) return false;
         }
@@ -866,6 +872,22 @@ export class OrkestAfkModule implements AgentModule {
         held.declinedAt = Date.now();
         await this.#end(held, "declined");
         return false;
+    }
+
+    /** GHO-242 — hands a run whose start card waits back to Father (await-start) and lets it go; false when refused. */
+    async #park(client: OrkestAfkClient, held: HeldRun): Promise<boolean> {
+        let parked = false;
+        try {
+            parked = await client.awaitStart(held.runId, held.fence);
+        } catch (error) {
+            if (isAbortedError(error)) throw error;
+            parked = false;
+        }
+        if (!parked) return false;
+        held.lost = true;
+        this.#held.delete(held.runId);
+        await held.releaseProjectLock?.();
+        return true;
     }
 
     async #project(

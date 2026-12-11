@@ -200,6 +200,19 @@ export class OrkestAfkClient {
         return response.body;
     }
 
+    /**
+     * GHO-242 — parks a run whose start card waits: Father takes the lease back and keeps the run until a person
+     * answers. True when parked; any refusal leaves the run with this worker.
+     */
+    async awaitStart(runId: string, fence: number): Promise<boolean> {
+        const response = await this.#call(
+            "POST",
+            `/internal/agency/afk/${enc(runId)}/await-start`,
+            { fence },
+        );
+        return response.status === 200;
+    }
+
     async approval(runId: string, key: string): Promise<AfkApproval | undefined> {
         const response = await this.#call(
             "GET",
