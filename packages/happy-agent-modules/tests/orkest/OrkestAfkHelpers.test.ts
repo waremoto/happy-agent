@@ -54,7 +54,7 @@ class TieredProvider extends BaseProvider {
     }
 
     session(id: string, options: SessionOptions): Promise<BaseSession> {
-        const provider = this;
+        const { requests, scripts } = this;
         return Promise.resolve(
             new (class extends BaseSession {
                 constructor() {
@@ -63,12 +63,12 @@ class TieredProvider extends BaseProvider {
                 run(ctx: Context, request: SessionRunRequest): SessionStream {
                     const model = request.model ?? "";
                     const configured = options.modelConfigurations?.[model];
-                    provider.requests.push({
+                    requests.push({
                         model,
                         request,
                         tools: (configured?.tools ?? options.tools ?? []).map((tool) => tool.name),
                     });
-                    const turn = provider.scripts[model]?.shift() ?? textTurn("nothing scripted");
+                    const turn = scripts[model]?.shift() ?? textTurn("nothing scripted");
                     if (typeof turn === "function") return turn(ctx);
                     return (async function* () {
                         yield* turn;
@@ -92,6 +92,8 @@ async function happy(
     vi.stubEnv("ORKEST_AFK_RUN", undefined);
     const providers = new AgentProviders();
     providers.add("gateway", provider, kind);
+    // Where the stray agent runs: an account whose agents do have a Write tool to be refused.
+    providers.add("stray", provider, "claude");
     const runtime = await startHappyAgentRuntime({
         happyHome: join(files.home, ".happy"),
         environment: files.environment,
@@ -369,12 +371,15 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
 
             const ctx = withAgentDatabase(runtime.ctx, runtime.database);
             const own = await runtime.system.config(ctx, afkDerivedId("a", RUN));
-            const stray = await runtime.system.create(ctx, { environment: own!.environment! });
+            const stray = await runtime.system.create(ctx, {
+                environment: own!.environment!,
+                ...(own!.modules === undefined ? {} : { modules: own!.modules }),
+            });
             await runtime.system.send(
                 ctx,
                 stray.id,
                 { role: "user", content: [{ type: "text", text: "go" }] },
-                { provider: "gateway", model: "anthropic/stray", permissionMode: "full_access" },
+                { provider: "stray", model: "anthropic/stray", permissionMode: "full_access" },
             );
             await expect
                 .poll(
@@ -383,6 +388,11 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
                     { timeout: SLOW_MS },
                 )
                 .toBe(2);
+            // The stray agent read why its call did not run.
+            const strayCalls = provider.requests.filter(({ model }) => model === "anthropic/stray");
+            expect(JSON.stringify(strayCalls[1]!.request.context)).toContain(
+                "belongs to no Orkest run",
+            );
             expect(existsSync(join(files.project, "stray.txt"))).toBe(false);
             release();
             const receipt = await json<Receipt>(join(files.out, "receipt.json"));

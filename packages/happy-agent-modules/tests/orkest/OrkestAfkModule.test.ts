@@ -821,7 +821,9 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                 textTurn("Done."),
             ]),
         );
-        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        for (let waited = 0; agency.run.state !== "proposed" && waited < 60_000; waited += 500) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
         expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
         expect(existsSync(join(output, "hello.txt")), JSON.stringify(agency.receipts())).toBe(true);
         expect(await readFile(join(output, "hello.txt"), "utf8")).toBe("hello");
@@ -889,7 +891,9 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
             installation,
             new ScriptedProvider([readTurn, textTurn("Done.")]),
         );
-        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        for (let waited = 0; agency.run.state !== "proposed" && waited < 60_000; waited += 500) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        }
         expect(agency.run.state, JSON.stringify(runtime.modules.orkestAfk.status)).toBe("proposed");
         expect(agency.toolAsks()).toHaveLength(0);
         expect(agency.receipts()[0]?.toolCalls).toEqual([
