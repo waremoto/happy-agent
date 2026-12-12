@@ -572,6 +572,16 @@ export function agentModelContext(modelId: string): AgentModelContext | undefine
 }
 
 /**
+ * Context limits of the tier lanes (Orkest D-91) an Orkest helper runs on. Claude Code does not know these names and
+ * assumes its smallest window, 200k, for them; its own compaction is off under Happy, so Happy compacts before that.
+ */
+export function tierLaneModelContext(modelId: string): AgentModelContext | undefined {
+    return ["tier-high", "tier-med", "tier-low"].includes(modelId)
+        ? { contextWindow: 200_000, autoCompactWindow: 160_000 }
+        : undefined;
+}
+
+/**
  * One registry holding every configured provider, each constructing its client on first use so a
  * credential is read when a session needs it rather than at startup.
  */

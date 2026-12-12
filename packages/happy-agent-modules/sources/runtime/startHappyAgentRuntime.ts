@@ -716,7 +716,7 @@ export async function startHappyAgentRuntime(
         const orkest = new OrkestModule(config, tasks, userInput);
         config.attendedRepoPath = (agentId) => orkest.attendedRepoPath(agentId);
         registerShutdown("orkest", async () => await orkest.close());
-        const orkestAfk = new OrkestAfkModule(config, tasks);
+        const orkestAfk = new OrkestAfkModule(config, tasks, abort, collaboration);
         registerShutdown("orkest-afk", async () => await orkestAfk.close());
         const gemini = new GeminiModule(config, compute.computeModule, chatMedia);
         const imageGeneration = new ImageGenerationModule(config, chatMedia);

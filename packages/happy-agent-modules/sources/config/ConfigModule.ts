@@ -50,6 +50,7 @@ import type { OrkestAfkEndpoint } from "../orkest/impl/OrkestAfkClient.js";
 import {
     agentModelCatalog,
     agentModelContext,
+    tierLaneModelContext,
     agentModels,
     foreignAgentModelContext,
     openAICompatibleModelContext,
@@ -2435,6 +2436,9 @@ export class ConfigModule implements AgentModule {
 
     /** Context limits for one enabled provider/model route: curated, or a foreign agent's own. */
     modelContext(providerId: string, modelId: string): AgentModelContext | undefined {
+        // A tier lane is a gateway's name for a model, never a catalog entry somebody picks.
+        const lane = tierLaneModelContext(modelId);
+        if (lane !== undefined && this.providerType(providerId) === "claude") return lane;
         const enabled = this.models.some(
             (model) => model.providerId === providerId && model.id === modelId,
         );

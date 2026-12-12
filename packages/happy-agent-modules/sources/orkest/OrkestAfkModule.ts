@@ -14,6 +14,7 @@ import {
     type AgentModuleHooks,
     type AgentModuleScope,
     type AgentSystemRef,
+    type AnyAgentTool,
 } from "@slopus/happy-agent-base";
 import type { MessageMode } from "@slopus/happy-agent-client";
 import {
@@ -23,8 +24,10 @@ import {
 } from "@slopus/happy-providers";
 import { delay, detach, isAbortedError, withLifetime, type Context } from "@steve.kite/stdlib";
 
+import { AbortModule } from "../abort/index.js";
+import { CollaborationModule } from "../collaboration/index.js";
 import { ConfigModule } from "../config/index.js";
-import { USER_MESSAGE_ORIGIN_METADATA } from "../impl/messageOrigin.js";
+import { senderAgentIdMetadata, USER_MESSAGE_ORIGIN_METADATA } from "../impl/messageOrigin.js";
 import { TasksModule, type TaskRecord } from "../tasks/index.js";
 import {
     OrkestAfkClient,
@@ -34,6 +37,17 @@ import {
     type OrkestAfkEndpoint,
 } from "./impl/OrkestAfkClient.js";
 import { scanContainerFit } from "./impl/OrkestAfkContainerFit.js";
+import {
+    AFK_HELPER_ANSWER_LIMIT,
+    AFK_HELPER_LIMIT,
+    afkHelperPrompt,
+    afkHelperReceipt,
+    afkHelperSeconds,
+    afkHelperTier,
+    afkHelperTool,
+    type AfkHelper,
+    type AfkHelperInput,
+} from "./impl/OrkestAfkHelper.js";
 import { OrkestAfkSingleRunClient } from "./impl/OrkestAfkSingleRunClient.js";
 import {
     acquireOrkestAfkProjectLock,
@@ -272,7 +286,12 @@ export function afkProgressLine(tool: string, args: unknown): string {
                   ? `${pattern} in ${path}`
                   : pattern
               : path || text(record.url) || text(record.query);
-    const line = `Running: ${tool}${detail ? ` — ${detail}` : ""}`
+    return afkChatLine(`Running: ${tool}${detail ? ` — ${detail}` : ""}`);
+}
+
+/** One line for the run's chat: credentials masked, cut to its length. */
+function afkChatLine(text: string): string {
+    const line = text
         .replace(/(bearer\s+)[^\s'"]+/gi, "$1***")
         .replace(/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)(?!bearer)[^\s'";]+/gi, "$1***");
     return line.length <= SUMMARY_MAX ? line : `${line.slice(0, SUMMARY_MAX - 1)}…`;
@@ -297,6 +316,8 @@ interface ToolCallRecord {
     readonly tool: string;
     readonly inputSha256: string;
     decision: "ran" | "approved" | "denied";
+    /** GHO-254 — the helper that made the call; absent for the run's own agent. */
+    readonly helper?: string;
 }
 
 interface HeldRun {
@@ -323,6 +344,8 @@ interface HeldRun {
         string,
         { key: string; tool: string; state: string; answeredBy: string | null }
     >;
+    /** GHO-254 — every helper this run started, by its agent. */
+    readonly helpers: Map<string, AfkHelper>;
     turns: number;
     text: string;
     lastText: string;
@@ -367,6 +390,8 @@ export class OrkestAfkModule implements AgentModule {
     readonly name = "orkest-afk";
     readonly #config: ConfigModule;
     readonly #tasks: TasksModule;
+    readonly #abort: AbortModule;
+    readonly #collaboration: CollaborationModule;
     readonly #held = new Map<string, HeldRun>();
     readonly #stop = new AbortController();
     #agents: AgentSystemRef | undefined;
@@ -379,9 +404,16 @@ export class OrkestAfkModule implements AgentModule {
     #status: "disabled" | "refused" | "running" = "disabled";
     #lastError: string | null = null;
 
-    constructor(config: ConfigModule, tasks: TasksModule) {
+    constructor(
+        config: ConfigModule,
+        tasks: TasksModule,
+        abort: AbortModule,
+        collaboration: CollaborationModule,
+    ) {
         this.#config = config;
         this.#tasks = tasks;
+        this.#abort = abort;
+        this.#collaboration = collaboration;
     }
 
     /** For diagnostics: whether the owner runs, how many runs it holds and the last failure. */
@@ -392,14 +424,17 @@ export class OrkestAfkModule implements AgentModule {
     readonly beforeStart = (ctx: Context, agents: AgentSystemRef): AgentModuleHooks => {
         this.#agents = agents;
         return {
+            tools: (_hookCtx, scope) => this.#helperTools(scope),
             beforeToolCall: (hookCtx, scope, call) => this.#beforeToolCall(hookCtx, scope, call),
             onEvent: (_hookCtx, scope, event) => this.#observe(scope.agent.id, event),
             afterTurn: (_hookCtx, scope) => {
-                const held = this.#byAgent(scope.agent.id);
-                if (held !== undefined) held.turns += 1;
+                const speaker =
+                    this.#byAgent(scope.agent.id) ?? this.#byHelper(scope.agent.id)?.helper;
+                if (speaker !== undefined) speaker.turns += 1;
                 return undefined;
             },
             afterAgentSettled: (hookCtx, scope, settlement) => {
+                this.#byHelper(scope.agent.id)?.helper.settle(settlement.error);
                 const held = this.#byAgent(scope.agent.id);
                 if (held === undefined || held.ending !== undefined) return;
                 if (this.#stop.signal.aborted || hookCtx.lifetime?.aborted) return;
@@ -965,6 +1000,7 @@ export class OrkestAfkModule implements AgentModule {
             receiptPublished: false,
             toolCalls: [],
             approvals: new Map(),
+            helpers: new Map(),
             spentApprovals: new Set(),
             turns: 0,
             text: "",
@@ -1187,13 +1223,27 @@ export class OrkestAfkModule implements AgentModule {
         scope: AgentModuleScope,
         call: AgentBaseToolCall,
     ): Promise<AgentBaseToolCallDecision | undefined> {
-        const held = this.#byAgent(scope.agent.id);
+        const byHelper = this.#byHelper(scope.agent.id);
+        const helper = byHelper?.helper;
+        const held = byHelper?.held ?? this.#byAgent(scope.agent.id);
         if (held === undefined) return await this.#unheld(ctx, scope.agent.id);
         const tool = call.tool.name;
         const inputSha256 = createHash("sha256").update(stableJson(call.arguments)).digest("hex");
+        const record = (decision: ToolCallRecord["decision"]): void => {
+            held.toolCalls.push({
+                tool,
+                inputSha256,
+                decision,
+                ...(helper === undefined ? {} : { helper: helper.description }),
+            });
+            if (helper !== undefined) helper.toolCalls += 1;
+        };
         // What the agent said before this call belongs to this call only.
         const intent = held.intent;
         held.intent = "";
+        if (helper?.outcome !== undefined) {
+            return refusal("This helper has already ended; the action did not run. Stop.");
+        }
         if (this.#deadlineReached(held)) {
             void this.#expireDeadline(held);
             return refusal("The bounded run deadline has passed. This action did not run.");
@@ -1222,7 +1272,7 @@ export class OrkestAfkModule implements AgentModule {
             (tool === "Write" || tool === "Edit") &&
             pathCandidates?.some(projectPathIsProtected) === true;
         if (writesProtectedPath) {
-            held.toolCalls.push({ tool, inputSha256, decision: "denied" });
+            record("denied");
             return refusal("Project control files cannot be changed by an AFK run.");
         }
         const explicitlyDenied =
@@ -1250,13 +1300,21 @@ export class OrkestAfkModule implements AgentModule {
                     );
                 }));
         if (explicitlyDenied) {
-            held.toolCalls.push({ tool, inputSha256, decision: "denied" });
+            record("denied");
             return refusal("The trusted project settings deny this action. It did not run.");
         }
         // GHO-242 (D-86) — in a container the box is the sandbox: past the deny rules, nothing asks a person.
         if (this.#singleRun !== undefined) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
-            await this.#progress(held, afkProgressLine(tool, call.arguments), true);
+            record("ran");
+            const line = afkProgressLine(tool, call.arguments);
+            if (helper !== undefined)
+                await this.#progress(
+                    held,
+                    afkChatLine(`Helper “${helper.description}” — ${line}`),
+                    true,
+                );
+            // Starting a helper says so itself, once it has started.
+            else if (tool !== "Agent") await this.#progress(held, line, true);
             return { type: "run" };
         }
         const allowlisted =
@@ -1271,7 +1329,7 @@ export class OrkestAfkModule implements AgentModule {
                 projectRuleDecision(held.project!.allowedRules, tool, candidate),
             );
         if (AFK_HARMLESS_TOOLS.has(tool)) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            record("ran");
             await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
@@ -1288,7 +1346,7 @@ export class OrkestAfkModule implements AgentModule {
                 ? afkReadStaysInside(tool, held.directory, call.arguments)
                 : pathScope?.inside === true)
         ) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            record("ran");
             await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
@@ -1306,7 +1364,7 @@ export class OrkestAfkModule implements AgentModule {
             afkReadOnlyGit((call.arguments as Record<string, string>)[shellArgument]!) &&
             (await shellStaysInProject(held.project?.path ?? held.directory, call.arguments))
         ) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            record("ran");
             await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
@@ -1315,7 +1373,7 @@ export class OrkestAfkModule implements AgentModule {
             !dangerousWrite &&
             (allowlisted || allowedByPath)
         ) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            record("ran");
             await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
@@ -1328,7 +1386,7 @@ export class OrkestAfkModule implements AgentModule {
             projectRuleDecision(held.project.allowedRules, tool) &&
             (await shellStaysInProject(held.project.path, call.arguments))
         ) {
-            held.toolCalls.push({ tool, inputSha256, decision: "ran" });
+            record("ran");
             await this.#progress(held, afkProgressLine(tool, call.arguments), true);
             return { type: "run" };
         }
@@ -1411,7 +1469,7 @@ export class OrkestAfkModule implements AgentModule {
                         ((tool === "Write" || tool === "Edit") &&
                             approvedPathCandidates?.some(projectPathIsProtected) === true)))
             ) {
-                held.toolCalls.push({ tool, inputSha256, decision: "denied" });
+                record("denied");
                 await this.#progress(
                     held,
                     `Blocked outside the supported project scope: ${tool}`,
@@ -1422,11 +1480,11 @@ export class OrkestAfkModule implements AgentModule {
                 );
             }
             held.spentApprovals.add(key);
-            held.toolCalls.push({ tool, inputSha256, decision: "approved" });
+            record("approved");
             await this.#progress(held, `Approved: ${tool}`, true);
             return { type: "run" };
         }
-        held.toolCalls.push({ tool, inputSha256, decision: "denied" });
+        record("denied");
         // The model reads the refusal; the run ends declined once its loop settles.
         held.declinedAt = Date.now();
         await this.#progress(held, `Declined: ${tool}`, true);
@@ -1479,6 +1537,10 @@ export class OrkestAfkModule implements AgentModule {
     /** A call from an AFK task this worker does not hold (yet) never runs. */
     async #unheld(ctx: Context, agentId: string): Promise<AgentBaseToolCallDecision | undefined> {
         if (this.#status !== "running") return undefined;
+        // GHO-254 — a container holds one run: an agent that is neither its own nor its helper has no rules to pass.
+        if (this.#singleRun !== undefined) {
+            return refusal("This agent belongs to no Orkest run; the action did not run. Stop.");
+        }
         let task: TaskRecord | undefined;
         try {
             task = await this.#tasks.forAgent(ctx, agentId);
@@ -1487,6 +1549,148 @@ export class OrkestAfkModule implements AgentModule {
         }
         if (task === undefined || !task.folderName.startsWith(AFK_FOLDER_PREFIX)) return undefined;
         return refusal("This Orkest run is not held by this worker; the action did not run. Stop.");
+    }
+
+    // ---- helpers (GHO-254) ------------------------------------------------------------------
+
+    /**
+     * The `Agent` tool, for the own agent of a container run on the Claude Code engine. Host runs and attended chats
+     * keep none, and neither does a helper: helpers do not start helpers.
+     */
+    #helperTools(scope: AgentModuleScope): readonly AnyAgentTool[] {
+        if (this.#singleRun === undefined || scope.agent.providerKind !== "claude") return [];
+        const held = this.#byAgent(scope.agent.id);
+        if (held === undefined) return [];
+        const { provider, effort, permissionMode } = scope.agent;
+        return [
+            afkHelperTool((ctx, input, callId) =>
+                this.#runHelper(ctx, held, input, callId, { provider, effort, permissionMode }),
+            ),
+        ];
+    }
+
+    /** One helper from start to answer. It ends with the call: an aborted call takes its helper along. */
+    async #runHelper(
+        ctx: Context,
+        held: HeldRun,
+        input: AfkHelperInput,
+        agentId: string,
+        mode: Pick<AgentModuleScope["agent"], "provider" | "effort" | "permissionMode">,
+    ): Promise<string> {
+        const agents = this.#agents;
+        if (agents === undefined) throw new Error("The agent system is not ready.");
+        if (held.ending !== undefined || held.lost || held.stopRequested || held.deadlineExpired)
+            throw new Error("This Orkest run has ended; no helper started. Stop.");
+        const working = [...held.helpers.values()].filter(({ outcome }) => outcome === undefined);
+        if (working.length >= AFK_HELPER_LIMIT) {
+            throw new Error(
+                `${String(AFK_HELPER_LIMIT)} helpers are already working, so this one did not start. Call Agent again once one has answered.`,
+            );
+        }
+        let settle: AfkHelper["settle"] = () => undefined;
+        const settled = new Promise<string | undefined>((resolve) => {
+            settle = resolve;
+        });
+        const helper: AfkHelper = {
+            agentId,
+            description: input.description.replace(/\s+/g, " ").trim().slice(0, 80) || "Helper",
+            model: afkHelperTier(input.model),
+            startedAt: Date.now(),
+            toolCalls: 0,
+            turns: 0,
+            text: "",
+            lastText: "",
+            settle,
+        };
+        // Before the agent exists, so none of its calls can arrive unknown.
+        held.helpers.set(agentId, helper);
+        const onAbort = (): void => {
+            void this.#endHelper(held, helper, "stopped");
+        };
+        ctx.lifetime?.addEventListener("abort", onAbort, { once: true });
+        try {
+            const parent = await agents.config(ctx, held.agentId);
+            await agents.create(
+                ctx,
+                {
+                    ...(parent?.environment === undefined
+                        ? {}
+                        : { environment: parent.environment }),
+                    ...(parent?.modules === undefined ? {} : { modules: parent.modules }),
+                    // The call below returns the answer; a settlement report would steer the run with it again.
+                    metadata: {
+                        ...this.#collaboration.unreportedAgentMetadata(),
+                        title: helper.description,
+                    },
+                },
+                { id: agentId, parent: held.agentId },
+            );
+            const heading = held.title.startsWith(held.workLabel)
+                ? held.title
+                : `${held.workLabel}: ${held.title}`;
+            await agents.send(
+                ctx,
+                agentId,
+                {
+                    role: "user",
+                    content: [{ type: "text", text: afkHelperPrompt(heading, input.prompt) }],
+                },
+                {
+                    metadata: senderAgentIdMetadata(held.agentId),
+                    provider: mode.provider,
+                    model: helper.model,
+                    ...(mode.effort === undefined ? {} : { effort: mode.effort }),
+                    permissionMode: mode.permissionMode,
+                },
+            );
+            await this.#progress(
+                held,
+                afkChatLine(`Helper started (${helper.model}): ${helper.description}`),
+                true,
+            );
+            const error = await settled;
+            if (helper.outcome === "stopped")
+                throw new Error("The helper was stopped before it finished.");
+            if (error !== undefined) throw new Error(`The helper failed: ${error}`);
+            await this.#endHelper(held, helper, "finished");
+            const answer = (helper.lastText || helper.text).trim();
+            return answer.length > 0 ? answer : "The helper finished without a final message.";
+        } catch (error) {
+            await this.#endHelper(held, helper, "failed");
+            throw error;
+        } finally {
+            ctx.lifetime?.removeEventListener("abort", onAbort);
+        }
+    }
+
+    /** Ends one helper once: whatever it still runs is stopped, and the chat says how it ended. */
+    async #endHelper(
+        held: HeldRun,
+        helper: AfkHelper,
+        outcome: NonNullable<AfkHelper["outcome"]>,
+    ): Promise<void> {
+        if (helper.outcome !== undefined) return;
+        helper.outcome = outcome;
+        helper.endedAt = Date.now();
+        const ctx = this.#root;
+        if (ctx !== undefined) {
+            try {
+                // Its processes too: a helper leaves nothing running behind its answer.
+                await this.#abort.abort(ctx, helper.agentId);
+            } catch (error) {
+                if (!isAbortedError(error))
+                    this.#lastError = error instanceof Error ? error.message : String(error);
+            }
+        }
+        helper.settle(undefined);
+        const calls = `${String(helper.toolCalls)} ${helper.toolCalls === 1 ? "call" : "calls"}`;
+        await this.#progress(
+            held,
+            afkChatLine(
+                `Helper ${outcome} (${helper.model}, ${calls}, ${String(afkHelperSeconds(helper))} s): ${helper.description}`,
+            ),
+            true,
+        );
     }
 
     // ---- ending ---------------------------------------------------------------------------
@@ -1508,6 +1712,9 @@ export class OrkestAfkModule implements AgentModule {
         const client = this.#client;
         const ctx = this.#root;
         if (client === undefined || ctx === undefined) return;
+        await Promise.all(
+            [...held.helpers.values()].map((helper) => this.#endHelper(held, helper, "stopped")),
+        );
         if (outcome === "declined" || outcome === "stopped") await this.#archive(ctx, held.taskId);
         await this.#progress(
             held,
@@ -1593,7 +1800,10 @@ export class OrkestAfkModule implements AgentModule {
             approvals: [...held.approvals.values()].map((approval) => ({ ...approval })),
             turns: held.turns,
             ...(this.#singleRun !== undefined
-                ? { placement: "container" }
+                ? {
+                      placement: "container",
+                      helpers: [...held.helpers.values()].map(afkHelperReceipt),
+                  }
                 : held.placement === undefined
                   ? {}
                   : {
@@ -1624,6 +1834,15 @@ export class OrkestAfkModule implements AgentModule {
     // ---- observation ----------------------------------------------------------------------
 
     #observe(agentId: string, event: SessionEvent): void {
+        const helper = this.#byHelper(agentId)?.helper;
+        if (helper !== undefined) {
+            if (event.type === "text_start") helper.text = "";
+            else if (event.type === "text_delta")
+                helper.text = (helper.text + event.delta).slice(-AFK_HELPER_ANSWER_LIMIT);
+            else if (event.type === "text_end" && helper.text.trim().length > 0)
+                helper.lastText = helper.text;
+            return;
+        }
         const held = this.#byAgent(agentId);
         if (held === undefined) return;
         if (event.type === "text_start") held.text = "";
@@ -1652,6 +1871,14 @@ export class OrkestAfkModule implements AgentModule {
 
     #byAgent(agentId: string): HeldRun | undefined {
         for (const held of this.#held.values()) if (held.agentId === agentId) return held;
+        return undefined;
+    }
+
+    #byHelper(agentId: string): { held: HeldRun; helper: AfkHelper } | undefined {
+        for (const held of this.#held.values()) {
+            const helper = held.helpers.get(agentId);
+            if (helper !== undefined) return { held, helper };
+        }
         return undefined;
     }
 }

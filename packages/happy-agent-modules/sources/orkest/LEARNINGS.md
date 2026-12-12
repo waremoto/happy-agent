@@ -118,3 +118,26 @@ its derived message id (Happy answers `existing`, never a second message), and o
 message derived from `${runId}:resume:${fence}` tells the model the worker restarted and that
 interrupted calls did not run. `afterAgentSettled` is ignored while the module or the agent is
 shutting down, so a restart never completes a run as failed.
+
+## A container run's helpers are Happy agents, not Claude Code's own sub-agents
+
+Attended-only hides `create_agent`, so an unattended run had no way to start a sub-agent, and the
+tier lanes (Orkest D-91) were unused inside runs. Switching Claude Code's built-in Agent tool on
+would have been shorter, but a built-in sub-agent's tool calls reach Happy under no identity of
+their own: no deny rule, protected file, receipt entry or progress line could say whose call it was.
+So this module offers its own tool, named `Agent` like Claude Code's, and each call starts a child
+agent with its own session in the same process and folder, waits for it and returns its last message.
+
+- Only the own agent of a container run (`ORKEST_AFK_SINGLE_RUN`) on a `claude` provider gets the
+  tool. Attended chats and host runs keep today's behaviour: a host run asks a person per action,
+  and a helper's asks would need their own cards. A helper gets no `Agent` tool.
+- A helper's calls pass the same `beforeToolCall` as the run's and are recorded in the same receipt
+  with the helper's name. In a container, an agent that is neither the run's own nor its helper runs
+  nothing.
+- A helper ends with its call. Whatever it left running is stopped, and an aborted call, a passed
+  deadline or the run's end stops it, so nothing works on after the result is written.
+- It is created unreported (`collaboration.reportToCreator`): the tool result already carries the
+  answer, and a settlement report would steer the run with it a second time.
+- The models are the gateway's lanes `tier-high`, `tier-med`, `tier-low`, never catalog entries, so
+  no picker offers them. `ConfigModule.modelContext` gives them the 200k window Claude Code assumes
+  for a name it does not know; without it Happy would never compact a helper.

@@ -1066,7 +1066,7 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         );
         expect(config.orkestAfk).toMatchObject({ url: agency.url, workerId: "happy-afk:test" });
         vi.stubEnv("ORKEST_AFK_RUN", undefined);
-        const module = new OrkestAfkModule(config, {} as never);
+        const module = new OrkestAfkModule(config, {} as never, {} as never, {} as never);
         cleanups.push(async () => await module.close());
         const db = moduleDatabase([], "orkest-afk-refuse");
         cleanups.push(() => db.close());
@@ -1115,7 +1115,9 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
         vi.stubEnv("ORKEST_AFK_WORKER_TOKEN_FILE", join(root, "missing.token"));
         const off = await testConfigRootedAt(root, settings);
         expect(off.orkestAfk).toBeUndefined();
-        expect(new OrkestAfkModule(off, {} as never).status.state).toBe("disabled");
+        expect(new OrkestAfkModule(off, {} as never, {} as never, {} as never).status.state).toBe(
+            "disabled",
+        );
     });
 });
 

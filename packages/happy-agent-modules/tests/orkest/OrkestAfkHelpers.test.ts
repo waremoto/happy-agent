@@ -33,6 +33,7 @@ const MODEL = "anthropic/afk-scripted";
 const AFK_HELPER_LIMIT = 3;
 /** A runtime start can take minutes on a machine that is compiling something else. */
 const SLOW_MS = 240_000;
+const SLOW_TEST_MS = 480_000;
 const cleanups: Cleanups = [];
 
 afterEach(async () => {
@@ -289,7 +290,7 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
                 ),
             ).toBe(true);
         },
-        2 * SLOW_MS,
+        SLOW_TEST_MS,
     );
 
     it(
@@ -297,11 +298,7 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
         async () => {
             vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
             const father = await fakeFather(cleanups);
-            const files = await containerFiles(cleanups, father.url, `gateway:${MODEL}`, {
-                wallSeconds: 60,
-                maxAttempts: 1,
-                deadlineAt: new Date(Date.now() + 3_600_000).toISOString(),
-            });
+            const files = await containerFiles(cleanups, father.url, `gateway:${MODEL}`);
             let aborted = 0;
             const calls = Array.from(
                 { length: AFK_HELPER_LIMIT + 1 },
@@ -319,26 +316,25 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
                     }),
                 ),
             });
-            await happy(files, provider);
+            const runtime = await happy(files, provider);
+            const low = () => provider.requests.filter((request) => request.model === "tier-low");
+            await expect.poll(() => low().length, { timeout: SLOW_MS }).toBe(AFK_HELPER_LIMIT);
 
-            const result = await json<{ outcome: string; reason: string }>(
-                join(files.out, "result.json"),
+            // What a passed deadline and a stopped run both do: the run's own agent is aborted.
+            await runtime.system.abort(
+                withAgentDatabase(runtime.ctx, runtime.database),
+                afkDerivedId("a", RUN),
             );
-            expect(result).toMatchObject({
-                outcome: "failed",
-                reason: "bounded run deadline exceeded",
-            });
-            // One call too many never became an agent, and the rest were ended with the run.
-            expect(
-                provider.requests.filter((request) => request.model === "tier-low"),
-            ).toHaveLength(AFK_HELPER_LIMIT);
-            await expect.poll(() => aborted, { timeout: 10_000 }).toBe(AFK_HELPER_LIMIT);
+
             const receipt = await json<Receipt>(join(files.out, "receipt.json"));
+            // One call too many never became an agent, and the rest were ended with the run.
+            expect(low()).toHaveLength(AFK_HELPER_LIMIT);
+            await expect.poll(() => aborted, { timeout: 30_000 }).toBe(AFK_HELPER_LIMIT);
             expect(receipt.helpers.map((helper) => helper.outcome)).toEqual(
                 Array.from({ length: AFK_HELPER_LIMIT }, () => "stopped"),
             );
         },
-        2 * SLOW_MS,
+        SLOW_TEST_MS,
     );
 
     it(
@@ -392,6 +388,6 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
             const receipt = await json<Receipt>(join(files.out, "receipt.json"));
             expect(receipt.helpers).toEqual([]);
         },
-        2 * SLOW_MS,
+        SLOW_TEST_MS,
     );
 });

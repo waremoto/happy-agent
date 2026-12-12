@@ -706,6 +706,21 @@ describe("ConfigModule", () => {
         });
     });
 
+    it("compacts an Orkest tier lane before Claude Code's window for a name it does not know", async () => {
+        const root = await mkdtemp(join(tmpdir(), "happy-agent-tier-lanes-"));
+        temporaryDirectories.push(root);
+        const module = await ConfigModule.load(join(root, ".happy"));
+        for (const lane of ["tier-high", "tier-med", "tier-low"]) {
+            expect(module.modelContext("claude", lane), lane).toEqual({
+                contextWindow: 200_000,
+                autoCompactWindow: 160_000,
+            });
+            expect(module.modelContext("codex", lane), lane).toBeUndefined();
+            // No picker offers a lane.
+            expect(module.models.some((model) => model.id === lane)).toBe(false);
+        }
+    });
+
     it("offers Grok 4.7 through Grok with its 500k context and xhigh effort ladder", async () => {
         const root = await mkdtemp(join(tmpdir(), "happy-agent-grok-4-7-catalog-"));
         temporaryDirectories.push(root);
