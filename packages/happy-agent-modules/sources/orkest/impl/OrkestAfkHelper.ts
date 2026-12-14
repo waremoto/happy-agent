@@ -74,6 +74,9 @@ export interface AfkHelper {
     turns: number;
     text: string;
     lastText: string;
+    /** GHO-258 — the text block being written, from its beginning, and the last finished one, as the chat shows it. */
+    words: string;
+    lastWords: string;
     /** Ends the wait of the call that started it, with the failure when there was one. */
     settle: (error: string | undefined) => void;
 }

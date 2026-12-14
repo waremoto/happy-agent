@@ -93,6 +93,9 @@ export type AfkCompletion =
       }
     | { readonly kind: "failed"; readonly reason: string };
 
+/** The longest progress line; Father stores no more (GHO-258). */
+export const AFK_PROGRESS_LIMIT = 4_000;
+
 /**
  * The owner side of Father's AFK lane. Every response is validated; anything unexpected is an
  * error, so the owner loop retries rather than acting on it. Nothing here logs a token or a body.
@@ -156,7 +159,7 @@ export class OrkestAfkClient {
         );
     }
 
-    /** One short progress line; the text is the module's own, never a tool input. */
+    /** One progress line: the module's own, or the agent's own words (GHO-258), which the module masked and cut. */
     async progress(runId: string, fence: number, text: string): Promise<AgencyAnswer> {
         return answer(
             await this.#call("POST", `/internal/agency/runs/${enc(runId)}/publish`, {
@@ -164,7 +167,7 @@ export class OrkestAfkClient {
                 eventType: "afk.progress",
                 agentId: this.#endpoint.workerId,
                 toolId: null,
-                payload: { text: text.slice(0, 300) },
+                payload: { text: text.slice(0, AFK_PROGRESS_LIMIT) },
             }),
         );
     }

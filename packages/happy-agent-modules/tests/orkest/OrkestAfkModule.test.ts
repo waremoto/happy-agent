@@ -595,9 +595,14 @@ describe("Orkest AFK owner (GHO-189.3.1)", () => {
                 toolId: null,
             });
             const text = (call.body as { payload: { text: string } }).payload.text;
+            // The agent's own words are the one exception (GHO-258); they are checked below.
+            if (text.startsWith("Says: ")) continue;
             expect(text.length).toBeLessThanOrEqual(300);
             expect(text).not.toContain("hello.txt");
         }
+        expect(agency.progress().filter((line) => line.startsWith("Says: "))).toEqual([
+            "Says: Created hello.txt.",
+        ]);
 
         // The receipt is published before the run completes as proposed.
         const paths = agency.calls.map((call) => call.path);

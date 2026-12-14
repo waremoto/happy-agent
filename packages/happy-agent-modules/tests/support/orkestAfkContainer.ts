@@ -24,13 +24,21 @@ interface Call {
 }
 
 /** Father as the container sees it: it records every call and accepts a publish only. */
-export async function fakeFather(cleanups: Cleanups) {
+export async function fakeFather(
+    cleanups: Cleanups,
+    /** How long a line takes to be taken, to show that a later one waits for it. */
+    delayMs: (line: string) => number = () => 0,
+) {
     const calls: Call[] = [];
     const server: Server = createServer(async (request, response) => {
         let text = "";
         for await (const chunk of request) text += chunk;
         const token = request.headers["x-orkest-worker-token"];
         const path = new URL(request.url ?? "/", "http://father").pathname;
+        const line = (JSON.parse(text || "null") as { payload?: { text?: string } } | null)?.payload
+            ?.text;
+        const delay = delayMs(line ?? "");
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
         calls.push({
             method: request.method ?? "",
             path,

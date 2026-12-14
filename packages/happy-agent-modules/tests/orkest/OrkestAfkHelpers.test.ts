@@ -283,6 +283,23 @@ describe("Orkest AFK helpers in a container run (GHO-254.1.1)", () => {
             const progress = father.progress();
             expect(progress).toContain("Helper started (tier-high): Plan it");
             expect(progress).toContain("Helper started (tier-low): List it");
+            // GHO-258.3.2 — a helper's answer, before the line that says it finished; the run's own words after them all.
+            for (const [description, answer] of [
+                ["Plan it", "HIGH-ANSWER"],
+                ["Write it", "MED-ANSWER"],
+                ["List it", "LOW-ANSWER"],
+            ] as const) {
+                const says = progress.indexOf(`Helper says (${description}): ${answer}`);
+                expect(says).toBeGreaterThan(-1);
+                expect(
+                    progress.findIndex(
+                        (line) =>
+                            line.startsWith("Helper finished (") &&
+                            line.endsWith(`: ${description}`),
+                    ),
+                ).toBeGreaterThan(says);
+            }
+            expect(progress.at(-2)).toBe("Says: Done with three helpers.");
             expect(
                 progress.some((line) => line.startsWith("Helper “Plan it” — Running: Write — ")),
             ).toBe(true);

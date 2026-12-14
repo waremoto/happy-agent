@@ -107,8 +107,9 @@ model says matters any more.
 
 Before completing, the module publishes `afk.receipt` (`receipt.json`): the last assistant text as
 the summary, every tool call with its input hash and decision, every approval with who answered it,
-and the turn count. Progress lines are the module's own short texts (never tool inputs); start,
-approval and end lines always go out, other lines at most every five seconds.
+and the turn count. Progress lines are the module's own short texts and the agent's own words
+(below), credentials masked; start, approval and end lines always go out, other lines at
+most every five seconds.
 
 ## Restart: reclaim, re-offer the brief by id, one continuation
 
@@ -118,6 +119,15 @@ its derived message id (Happy answers `existing`, never a second message), and o
 message derived from `${runId}:resume:${fence}` tells the model the worker restarted and that
 interrupted calls did not run. `afterAgentSettled` is ignored while the module or the agent is
 shutting down, so a restart never completes a run as failed.
+
+## The agent's own words are progress lines, sent in order
+
+A run's chat showed its tool calls and never what the agent said between them (GHO-258). Each finished
+text block is now one line, `Says: ` and the text with its line breaks; a helper's last one is
+`Helper says (<description>): `. The stream's hook is synchronous and must not wait, so every line of a
+run goes through one chain: a call waits for the words before it, at most 10 seconds, and then goes on.
+The words are masked whole and cut at the end. The receipt's summary keeps the end of the last text
+instead, and starts with an ellipsis when its beginning is missing.
 
 ## A container run's helpers are Happy agents, not Claude Code's own sub-agents
 

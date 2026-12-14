@@ -30,6 +30,7 @@ import { ConfigModule } from "../config/index.js";
 import { senderAgentIdMetadata, USER_MESSAGE_ORIGIN_METADATA } from "../impl/messageOrigin.js";
 import { TasksModule, type TaskRecord } from "../tasks/index.js";
 import {
+    AFK_PROGRESS_LIMIT,
     OrkestAfkClient,
     type AfkApproval,
     type AfkCompletion,
@@ -67,6 +68,10 @@ const LEASE_SECONDS = 120;
 const HEARTBEAT_MS = 30_000;
 /** Ordinary progress lines are rate-limited; start, approval and end lines always go out. */
 const PROGRESS_MS = 5_000;
+/** How long a call waits for its own line, and the lines before it, to reach Orkest; they still go out after that. */
+const PROGRESS_WAIT_MS = 10_000;
+/** What is kept of a text block, from its beginning, until it ends and is masked and cut for the chat. */
+const WORDS_LIMIT = 16_000;
 /** A declined run whose model keeps going is ended anyway after this long. */
 const DECLINE_GRACE_MS = 60_000;
 const SUMMARY_LIMIT = 4_000;
@@ -289,11 +294,39 @@ export function afkProgressLine(tool: string, args: unknown): string {
     return afkChatLine(`Running: ${tool}${detail ? ` — ${detail}` : ""}`);
 }
 
-/** One line for the run's chat: credentials masked, cut to its length. */
-function afkChatLine(text: string): string {
-    const line = text
+function afkMasked(text: string): string {
+    return text
         .replace(/(bearer\s+)[^\s'"]+/gi, "$1***")
         .replace(/((?:token|password|secret|api[_-]?key)\s*[=:]\s*)(?!bearer)[^\s'";]+/gi, "$1***");
+}
+
+/**
+ * GHO-258 — what the agent said, for the run's chat: the prefix and the text with its line breaks, credentials masked
+ * and then cut at the end with an ellipsis. `undefined` when there is nothing to say.
+ */
+export function afkSaysLine(prefix: string, text: string): string | undefined {
+    // Neither is text to Orkest's database: NUL, and half of a surrogate pair at the cut.
+    const said = afkMasked(text.replaceAll("\u0000", "").trim());
+    if (said.length === 0) return undefined;
+    const line = `${prefix}${said}`;
+    // Words that outgrew the buffer lost their end there, even when masking made the rest short again.
+    if (line.length <= AFK_PROGRESS_LIMIT && text.length <= WORDS_LIMIT) return line;
+    return `${line.slice(0, AFK_PROGRESS_LIMIT - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
+}
+
+/** A text block as it grows: its beginning is what is kept, at least WORDS_LIMIT of it. */
+function grow(words: string, delta: string): string {
+    return words.length > WORDS_LIMIT ? words : words + delta;
+}
+
+/** The last `limit` characters, with an ellipsis in front when the beginning is missing. */
+function tail(text: string, limit: number): string {
+    return text.length <= limit ? text : `…${text.slice(1 - limit)}`;
+}
+
+/** One line for the run's chat: credentials masked, cut to its length. */
+function afkChatLine(text: string): string {
+    const line = afkMasked(text);
     return line.length <= SUMMARY_MAX ? line : `${line.slice(0, SUMMARY_MAX - 1)}…`;
 }
 
@@ -351,6 +384,10 @@ interface HeldRun {
     lastText: string;
     /** GHO-241 — what the agent said just before its next call; read once, by that call's ask. */
     intent: string;
+    /** GHO-258 — the text block being written, from its beginning: what the chat shows when it ends. */
+    words: string;
+    /** GHO-258 — the run's lines go out one after another, in the order they happened. */
+    publishing: Promise<void>;
     /** GHO-241.6 — approval keys already used to run a call: an approval lets one call through, once. */
     readonly spentApprovals: Set<string>;
     deadlineAt?: number;
@@ -1006,6 +1043,8 @@ export class OrkestAfkModule implements AgentModule {
             text: "",
             lastText: "",
             intent: "",
+            words: "",
+            publishing: Promise.resolve(),
             deadlineExpired: false,
         };
         this.#held.set(run.runId, held);
@@ -1600,6 +1639,8 @@ export class OrkestAfkModule implements AgentModule {
             turns: 0,
             text: "",
             lastText: "",
+            words: "",
+            lastWords: "",
             settle,
         };
         // Before the agent exists, so none of its calls can arrive unknown.
@@ -1652,6 +1693,11 @@ export class OrkestAfkModule implements AgentModule {
             if (helper.outcome === "stopped")
                 throw new Error("The helper was stopped before it finished.");
             if (error !== undefined) throw new Error(`The helper failed: ${error}`);
+            const says = afkSaysLine(
+                `Helper says (${helper.description}): `,
+                helper.lastWords || helper.words,
+            );
+            if (says !== undefined) await this.#progress(held, says, true);
             await this.#endHelper(held, helper, "finished");
             const answer = (helper.lastText || helper.text).trim();
             return answer.length > 0 ? answer : "The helper finished without a final message.";
@@ -1836,37 +1882,61 @@ export class OrkestAfkModule implements AgentModule {
     #observe(agentId: string, event: SessionEvent): void {
         const helper = this.#byHelper(agentId)?.helper;
         if (helper !== undefined) {
-            if (event.type === "text_start") helper.text = "";
-            else if (event.type === "text_delta")
-                helper.text = (helper.text + event.delta).slice(-AFK_HELPER_ANSWER_LIMIT);
-            else if (event.type === "text_end" && helper.text.trim().length > 0)
+            if (event.type === "text_start") {
+                helper.text = "";
+                helper.words = "";
+            } else if (event.type === "text_delta") {
+                helper.text = tail(helper.text + event.delta, AFK_HELPER_ANSWER_LIMIT);
+                helper.words = grow(helper.words, event.delta);
+            } else if (event.type === "text_end" && helper.text.trim().length > 0) {
                 helper.lastText = helper.text;
+                helper.lastWords = helper.words;
+            }
             return;
         }
         const held = this.#byAgent(agentId);
         if (held === undefined) return;
-        if (event.type === "text_start") held.text = "";
-        else if (event.type === "text_delta")
-            held.text = (held.text + event.delta).slice(-SUMMARY_LIMIT);
-        else if (event.type === "text_end" && held.text.trim().length > 0) {
+        if (event.type === "text_start") {
+            held.text = "";
+            held.words = "";
+        } else if (event.type === "text_delta") {
+            held.text = tail(held.text + event.delta, SUMMARY_LIMIT);
+            held.words = grow(held.words, event.delta);
+        } else if (event.type === "text_end" && held.text.trim().length > 0) {
             held.lastText = held.text;
             held.intent = held.text;
+            // Not awaited: the stream goes on, and the next call's line waits its turn behind this one.
+            const says = afkSaysLine("Says: ", held.words);
+            if (says !== undefined) void this.#progress(held, says, true);
         }
     }
 
-    /** One progress line; ordinary lines at most every five seconds. Never throws. */
+    /**
+     * One progress line, after every line before it; ordinary lines at most every five seconds. Never throws, and waits
+     * for Orkest at most PROGRESS_WAIT_MS.
+     */
     async #progress(held: HeldRun, text: string, always = false): Promise<void> {
         const client = this.#client;
         if (client === undefined) return;
         const now = Date.now();
         if (!always && now - held.lastProgress < PROGRESS_MS) return;
         held.lastProgress = now;
-        try {
-            const result = await client.progress(held.runId, held.fence, text);
-            if (!result.ok && result.final) held.lost = true;
-        } catch {
-            // Progress is display-only.
-        }
+        const sent = held.publishing.then(async () => {
+            if (held.lost) return;
+            try {
+                const result = await client.progress(held.runId, held.fence, text);
+                if (!result.ok && result.final) held.lost = true;
+            } catch {
+                // Progress is display-only.
+            }
+        });
+        held.publishing = sent;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const waited = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, PROGRESS_WAIT_MS);
+        });
+        await Promise.race([sent, waited]);
+        clearTimeout(timer);
     }
 
     #byAgent(agentId: string): HeldRun | undefined {
