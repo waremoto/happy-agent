@@ -272,7 +272,15 @@ export const abortBodySchema = Type.Object(
     { additionalProperties: false },
 );
 
-/** Operator-only message for a managed agent, scoped to its direct visible coordinator. */
+/** Operator-only delegation on a live ticket. */
+export const operatorDelegateBodySchema = Type.Object(
+    {
+        id: Type.String({ pattern: "^[a-zA-Z0-9_-]{1,120}$" }),
+        text: Type.String({ minLength: 1, maxLength: 16000, pattern: "\\S" }),
+    },
+    { additionalProperties: false },
+);
+
 export const operatorMessageBodySchema = Type.Object(
     {
         parentAgentId: apiIdSchema,

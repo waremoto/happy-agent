@@ -266,6 +266,41 @@ export class CollaborationModule implements AgentModule {
         return { ...selection, provider: selected.providerId };
     }
 
+    /** The host admits a person, never a model. Keep the normal budget and delivery identity. */
+    async operatorDelegate(
+        ctx: Context,
+        parent: string,
+        child: string,
+        digest: string,
+        input: unknown,
+        holdsTicket: (id: string) => boolean,
+    ): Promise<boolean> {
+        if (!Value.Check(collaborationCreateInputSchema, input) || input.read_only !== true)
+            return false;
+        return this.#serializeToolCreation(async () => {
+            const agents = this.#requireAgents();
+            if (!holdsTicket(parent) || (await agents.parentOf(ctx, parent)) !== null) return false;
+            const existing = await agents.config(ctx, child);
+            if (existing === undefined) {
+                await this.#assertToolCreationCapacity(ctx, parent);
+            } else if (
+                existing.metadata?.["operatorDigest"] !== digest ||
+                (await agents.parentOf(ctx, child)) !== parent ||
+                isArchived(existing.metadata)
+            ) {
+                return false;
+            } else if (existing.metadata?.["lastMode"]) {
+                return true;
+            }
+            if (!holdsTicket(parent)) return false;
+            await this.createAgent(ctx, parent, input, child, {
+                metadata: { operatorDigest: digest },
+                creatorPermissionMode: "read_only",
+            });
+            return true;
+        });
+    }
+
     /**
      * Create a collaborator and hand it its opening task. The call returns as soon as the work is
      * in the collaborator's inbox; whatever it has to say comes back later as a message.

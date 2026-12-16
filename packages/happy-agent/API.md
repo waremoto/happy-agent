@@ -1560,7 +1560,8 @@ Field groups:
     - inference is not retried after a failed request;
     - onboarding sends Happy no hidden instructions;
     - peer messaging, exported bots, and the mobile connector are off;
-    - agents cannot create subagents or subtasks, or message bots and task agents;
+    - agents cannot create subagents or subtasks, or message bots and task agents.
+      A person can request a read-only helper through the Orkest operator-delegate route;
     - the Spaces prioritizing agent never wakes on its own;
     - agents are not offered the secret tools (`create_secret`, `update_secret`,
       `attach_secret`, `detach_secret`, `list_secrets`, `reference_secret`), MCP configuration
@@ -8307,6 +8308,25 @@ events, and the transcript contain only the secret ID.
 
 Questions have their own events (`question.created`, `question.updated`) so watching clients
 show and clear the prompt in real time; aborting the run cancels an open question.
+
+### `POST /v0/agents/:agentId/operator-delegate`
+
+An authenticated Orkest operator can explicitly start a single read-only helper on a ticket
+currently held by this attended worker. The trusted Dashboard verifies tenant, owner and active
+ticket before forwarding `X-Orkest-Intervention: 1`. The generic renderer must never set it.
+Missing header, inactive parents and nested delegation return 403. This is a human action.
+It does not expose creation or messaging tools to models, enable scheduling or change peer policy.
+
+Send `{ "id": "request-123", "text": "Check the test instructions" }`. The request ID accepts
+1–120 ASCII letters, digits, underscores or hyphens. Text must be nonblank and at most 16,000
+characters. The helper shares the parent environment and model selection, subject to the
+collaborator budget, with read-only permissions. The parent receives a durable user notice
+about the assignment. Both can consume paid model turns.
+
+Success is 202 with `{ "parentAgentId": "...", "childAgentId": "..." }`. Retry the same ID
+and assignment on the same ticket to recover the child and finish a missing notice. Reusing
+the ID with different text returns 409. An unavailable parent mode also returns 409. The
+existing activity and intervention routes apply to the new child.
 
 ### `POST /v0/agents/:agentId/operator-messages`
 

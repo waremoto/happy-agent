@@ -829,6 +829,7 @@ export async function startHappyAgentRuntime(
             providerClis,
             providerRoutes,
             onboarding,
+            { collaboration, holdsTicket: (id) => orkest.holdsTicket(id) },
         );
         api = apiModule;
 

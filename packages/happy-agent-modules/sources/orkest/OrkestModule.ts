@@ -240,6 +240,16 @@ export class OrkestModule implements AgentModule {
         this.#userInput?.setNativeToolRefusal(agentId, undefined);
     }
 
+    /** Only a currently held ticket may receive a person-initiated helper. */
+    holdsTicket(agentId: string): boolean {
+        return (
+            this.#config.attendedOnly &&
+            [...this.#open.values()].some(
+                (session) => session.agentId === agentId && session.ticket !== undefined,
+            )
+        );
+    }
+
     /** Resolve the native harness directory from the admitted session, including a resumed task. */
     attendedRepoPath(agentId: string): string | undefined {
         for (const session of this.#open.values()) {

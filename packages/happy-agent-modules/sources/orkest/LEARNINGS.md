@@ -151,3 +151,11 @@ agent with its own session in the same process and folder, waits for it and retu
 - The models are the gateway's lanes `tier-high`, `tier-med`, `tier-low`, never catalog entries, so
   no picker offers them. `ConfigModule.modelContext` gives them the 200k window Claude Code assumes
   for a name it does not know; without it Happy would never compact a helper.
+
+## Operator delegation keeps the attended scheduler closed
+
+The worker admits only a trusted operator request on a ticket held in OrkestModule. The model tool
+list stays unchanged. Use the parent and request ID for a deterministic child identity, check the
+assignment digest and current parent, and use the normal collaborator capacity lock. A retry can
+finish the parent notice after a lost response without starting another helper. Test this against
+an attended ticket fixture, because a general Happy gym allows model delegation by default.

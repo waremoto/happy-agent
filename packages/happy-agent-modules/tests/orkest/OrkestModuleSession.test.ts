@@ -661,6 +661,52 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
         }
     }, 240_000);
 
+    it("operator delegation permits one read-only child per ticket request, never recursion", async () => {
+        const repo = await mkdtemp(join(inject("orkestFixtureRoot"), "repo-"));
+        const father = await fakeFather(
+            { kind: "ticket", projectId: PROJECT, path: null, repoPath: repo },
+            { projectId: PROJECT, workLabel: "SYN-7", title: "SYN-7: Review", brief: "Review" },
+        );
+        const { runtime } = await happy(father.url, "http://127.0.0.1:9", [
+            textTurn("Ready"),
+            textTurn("Acknowledged"),
+            textTurn("Done"),
+            textTurn("Noted"),
+        ]);
+        await openTask(runtime, father);
+        const parent = derivedId("a", RUN);
+        const server = createServer(
+            (req, res) => void runtime.api.handleRequest(dbCtx(runtime), req, res),
+        );
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        cleanups.push(async () => {
+            server.closeAllConnections();
+            server.close();
+        });
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("No address");
+        const post = (id: string, trusted = true, text = "Review the brief") =>
+            fetch(`http://127.0.0.1:${address.port}/v0/agents/${id}/operator-delegate`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${runtime.api.token()}`,
+                    ...(trusted ? { "X-Orkest-Intervention": "1" } : {}),
+                },
+                body: JSON.stringify({ id: "probe12345", text }),
+            });
+        expect((await post(parent, false)).status).toBe(403);
+        const response = await post(parent);
+        const result = (await response.json()) as { childAgentId: string };
+        expect(response.status, JSON.stringify(result)).toBe(202);
+        expect((await post(parent)).status).toBe(202);
+        expect((await post(parent, true, "Different")).status).toBe(409);
+        expect((await post(result.childAgentId)).status).toBe(403);
+        expect(await runtime.system.childOf(dbCtx(runtime), parent)).toEqual([result.childAgentId]);
+        const child = await runtime.system.config(dbCtx(runtime), result.childAgentId);
+        expect(child?.metadata?.["lastMode"]).toMatchObject({ permissionMode: "read_only" });
+    });
+
     it("starts a ticket session of a project in its repository and tells its agent the work item", async () => {
         const repo = await mkdtemp(join(inject("orkestFixtureRoot"), "repo-"));
         const father = await fakeFather(

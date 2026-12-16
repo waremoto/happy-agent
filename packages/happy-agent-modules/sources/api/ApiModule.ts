@@ -386,6 +386,7 @@ import {
     invokeSlashCommandRequestSchema,
     messageSendActionBlockSchema,
     messageSendBodySchema,
+    operatorDelegateBodySchema,
     operatorMessageBodySchema,
     operatorStopBodySchema,
     profilePatchBodySchema,
@@ -830,6 +831,10 @@ export class ApiModule implements AgentModule {
         providerClis?: ProviderClisModule,
         providerRoutes?: ProviderRoutesModule,
         onboarding?: OnboardingModule,
+        private readonly operator?: {
+            collaboration: import("../collaboration/index.js").CollaborationModule;
+            holdsTicket: (agentId: string) => boolean;
+        },
     ) {
         this.#abort = abort;
         this.#config = config;
@@ -4818,9 +4823,10 @@ export class ApiModule implements AgentModule {
             sendJson(response, 200, await this.#focusedAgentResponse(ctx, agentMatch[1] as string));
             return true;
         }
-        const operatorAction = /^\/v0\/agents\/([a-z][a-z0-9]*)\/operator-(messages|stop)$/.exec(
-            url.pathname,
-        );
+        const operatorAction =
+            /^\/v0\/agents\/([a-z][a-z0-9]*)\/operator-(messages|stop|delegate)$/.exec(
+                url.pathname,
+            );
         if (operatorAction !== null && request.method === "POST") {
             if (request.headers["x-orkest-intervention"] !== "1") {
                 throw new ApiError(
@@ -4830,7 +4836,51 @@ export class ApiModule implements AgentModule {
                 );
             }
             const agentId = operatorAction[1] as string;
-            const operation = operatorAction[2] as "messages" | "stop";
+            const operation = operatorAction[2];
+            if (operation === "delegate") {
+                const body = await bodyAs(
+                    request,
+                    operatorDelegateBodySchema,
+                    "operator delegation",
+                );
+                if (!this.operator?.holdsTicket(agentId)) {
+                    throw new ApiError(403, "forbidden", "An active Orkest ticket is required.");
+                }
+                const mode = await this.#operatorInterventionMode(ctx, agentId);
+                const childAgentId =
+                    "oh" +
+                    createHash("sha256")
+                        .update(JSON.stringify([agentId, body.id]))
+                        .digest("hex")
+                        .slice(0, 24);
+                const accepted = await this.operator.collaboration.operatorDelegate(
+                    ctx,
+                    agentId,
+                    childAgentId,
+                    createHash("sha256").update(body.text).digest("hex"),
+                    {
+                        title: Array.from(body.text.trim().replace(/\s+/g, " "))
+                            .slice(0, 64)
+                            .join(""),
+                        text: body.text,
+                        provider: mode.providerId,
+                        model: mode.modelId,
+                        effort: mode.effort,
+                        ...(mode.serviceTier === null ? {} : { serviceTier: mode.serviceTier }),
+                        read_only: true,
+                    },
+                    this.operator.holdsTicket,
+                );
+                if (!accepted) throw new ApiError(409, "conflict", "Cannot reuse this delegation.");
+                await this.#sendUserMessage(ctx, agentId, {
+                    id: operatorNoticeId(childAgentId, "delegate:" + body.id),
+                    text: `The user delegated a read-only assignment to child agent ${childAgentId}. It has already started. Do not spawn another helper. Assignment: ${body.text}`,
+                    mode,
+                    delivery: "queue",
+                });
+                sendJson(response, 202, { childAgentId, parentAgentId: agentId });
+                return true;
+            }
             const cursor = this.#journal.cursor();
             if (operation === "messages") {
                 const body = await bodyAs(request, operatorMessageBodySchema, "operator message");
