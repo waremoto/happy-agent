@@ -1,5 +1,14 @@
 # API module learnings
 
+## A coordinator can be informed when a person intervenes in a hidden child
+
+Hidden collaborators remain absent from agent lists and their ordinary send, draft, archive, and
+read routes remain restricted. Orkest may intervene in a direct child after it proves access to
+the child's user-visible coordinator. The daemon requires the matching parent ID and a dedicated
+intervention header, queues a durable notice in the coordinator chat, and binds redirects and
+stops to the child run ID so a late action cannot target newer work. A stable separate notice ID
+lets a retry finish notifying the parent without duplicating either conversation's turn.
+
 ## Opaque settings support cannot advertise a membership policy
 
 An older daemon accepts arbitrary `surfaces.autoJoin` values but does not interpret them, so
