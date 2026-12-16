@@ -386,6 +386,8 @@ import {
     invokeSlashCommandRequestSchema,
     messageSendActionBlockSchema,
     messageSendBodySchema,
+    operatorMessageBodySchema,
+    operatorStopBodySchema,
     profilePatchBodySchema,
     projectCloneBodySchema,
     projectRegisterBodySchema,
@@ -471,6 +473,7 @@ const MAX_SSE_BUFFER_BYTES = 64 * 1024 * 1024;
 const HEARTBEAT_MS = 15_000;
 const MAX_TERMINAL_WIRE_MESSAGE_BYTES = 4 * 1024 * 1024 + 20;
 const MAX_ANNOUNCED_PENDING_MESSAGES = 10_000;
+const OPERATOR_NOTICE_ID_PREFIX = "n";
 const MAX_ANNOUNCED_AGENT_CREATIONS = 10_000;
 const MAX_ANNOUNCED_TERMINAL_RUNS = 10_000;
 const MAX_ANNOUNCED_EXECUTION_CONFIGURATIONS = 512 * 64;
@@ -4815,6 +4818,123 @@ export class ApiModule implements AgentModule {
             sendJson(response, 200, await this.#focusedAgentResponse(ctx, agentMatch[1] as string));
             return true;
         }
+        const operatorAction = /^\/v0\/agents\/([a-z][a-z0-9]*)\/operator-(messages|stop)$/.exec(
+            url.pathname,
+        );
+        if (operatorAction !== null && request.method === "POST") {
+            if (request.headers["x-orkest-intervention"] !== "1") {
+                throw new ApiError(
+                    403,
+                    "forbidden",
+                    "Operator intervention requires the Orkest intervention header.",
+                );
+            }
+            const agentId = operatorAction[1] as string;
+            const operation = operatorAction[2] as "messages" | "stop";
+            const cursor = this.#journal.cursor();
+            if (operation === "messages") {
+                const body = await bodyAs(request, operatorMessageBodySchema, "operator message");
+                await this.#assertManagedAgentForParent(ctx, agentId, body.parentAgentId);
+                const delivery = body.delivery ?? "queue";
+                const existingChildMessage = await ctx.inTx(
+                    async (txCtx) => await this.#sentUserMessage(txCtx, agentId, body.id),
+                );
+                const activeRunId = await this.#activeRunId(ctx, agentId);
+                if (delivery === "redirect" && existingChildMessage === undefined) {
+                    if (body.expectedRunId === undefined || activeRunId !== body.expectedRunId) {
+                        throw new ApiError(
+                            409,
+                            "conflict",
+                            "The run to redirect is no longer active.",
+                        );
+                    }
+                }
+                const childMode = await this.#operatorInterventionMode(ctx, agentId);
+                const child = await this.#sendUserMessage(
+                    ctx,
+                    agentId,
+                    {
+                        id: body.id,
+                        text: body.text,
+                        mode: childMode,
+                        delivery: delivery === "redirect" ? "steer" : "queue",
+                    },
+                    body.parentAgentId,
+                    delivery === "redirect" ? body.expectedRunId : undefined,
+                );
+                const parentMode = await this.#operatorInterventionMode(ctx, body.parentAgentId);
+                const parentNotice = await this.#sendUserMessage(ctx, body.parentAgentId, {
+                    id: operatorNoticeId(agentId, body.id),
+                    text: `The user ${delivery === "redirect" ? "redirected" : "sent a follow-up to"} child agent ${agentId}. Their instruction is: ${body.text}`,
+                    mode: parentMode,
+                    delivery: "queue",
+                });
+                sendJson(response, 202, {
+                    childAgentId: agentId,
+                    parentAgentId: body.parentAgentId,
+                    delivery,
+                    message: child.message,
+                    parentNotice: parentNotice.message,
+                    cursor,
+                });
+                return true;
+            }
+            const body = await bodyAs(request, operatorStopBodySchema, "operator stop");
+            await this.#assertManagedAgentForParent(ctx, agentId, body.parentAgentId);
+            const noticeId = operatorNoticeId(agentId, body.id);
+            const existingNotice = await ctx.inTx(
+                async (txCtx) => await this.#sentUserMessage(txCtx, body.parentAgentId, noticeId),
+            );
+            if (existingNotice === undefined) {
+                await ctx.inTx(async (txCtx) => {
+                    await this.#assertManagedAgentForParent(txCtx, agentId, body.parentAgentId);
+                    const childConfig = await this.#agentSystem().config(txCtx, agentId);
+                    const previousStops = Array.isArray(childConfig?.metadata?.["operatorStops"])
+                        ? (childConfig.metadata["operatorStops"] as unknown[])
+                        : [];
+                    const alreadyStopped = previousStops.some(
+                        (entry) =>
+                            typeof entry === "object" &&
+                            entry !== null &&
+                            (entry as Record<string, unknown>)["id"] === body.id &&
+                            (entry as Record<string, unknown>)["parentAgentId"] ===
+                                body.parentAgentId &&
+                            (entry as Record<string, unknown>)["runId"] === body.expectedRunId,
+                    );
+                    if (alreadyStopped) return;
+                    const currentRunId = await this.#activeRunId(txCtx, agentId);
+                    if (currentRunId !== body.expectedRunId) {
+                        throw new ApiError(409, "conflict", "The run to stop is no longer active.");
+                    }
+                    await this.#abort.abort(txCtx, agentId);
+                    await this.#updateAgentMetadata(txCtx, agentId, {
+                        operatorStops: [
+                            ...previousStops.slice(-31),
+                            {
+                                id: body.id,
+                                parentAgentId: body.parentAgentId,
+                                runId: body.expectedRunId,
+                            },
+                        ],
+                    });
+                });
+            }
+            const parentMode = await this.#operatorInterventionMode(ctx, body.parentAgentId);
+            const parentNotice = await this.#sendUserMessage(ctx, body.parentAgentId, {
+                id: noticeId,
+                text: `The user stopped child agent ${agentId} at run ${body.expectedRunId}.`,
+                mode: parentMode,
+                delivery: "queue",
+            });
+            sendJson(response, 202, {
+                childAgentId: agentId,
+                parentAgentId: body.parentAgentId,
+                stoppedRunId: body.expectedRunId,
+                parentNotice: parentNotice.message,
+                cursor,
+            });
+            return true;
+        }
         const action =
             /^\/v0\/agents\/([a-z][a-z0-9]*)\/(send|messages|question|abort|compact|read|archive|unarchive|reorder|subtask-reorder|draft|usage|mode|bootstrap|activity)$/.exec(
                 url.pathname,
@@ -5381,15 +5501,29 @@ export class ApiModule implements AgentModule {
             readonly text: string;
             readonly mode: NonNullable<Static<typeof messageSendBodySchema>["mode"]>;
         },
+        managedByParent?: string,
+        expectedRunId?: string,
     ): Promise<{ readonly message: unknown; readonly cursor: string | null }> {
         const body = { ...parsed, mode: requestedAgentMode(parsed.mode) };
         const id = body.id ?? createId();
         return await this.#serializeMessageSend(id, async () => {
             const cursor = this.#journal.cursor();
-            const existing = await ctx.inTx(
-                async (txCtx) => await this.#sentUserMessage(txCtx, agentId, id),
-            );
+            const existing = await ctx.inTx(async (txCtx) => {
+                if (managedByParent === undefined) {
+                    await this.#assertUserControlledAgent(txCtx, agentId);
+                } else {
+                    await this.#assertManagedAgentForParent(txCtx, agentId, managedByParent);
+                }
+                return await this.#sentUserMessage(txCtx, agentId, id);
+            });
             if (existing !== undefined) return { message: existing, cursor };
+
+            if (expectedRunId !== undefined) {
+                const activeRunId = await this.#activeRunId(ctx, agentId);
+                if (activeRunId !== expectedRunId) {
+                    throw new ApiError(409, "conflict", "The run to redirect is no longer active.");
+                }
+            }
 
             const selected = this.#config.models.find(
                 (model) =>
@@ -5476,7 +5610,21 @@ export class ApiModule implements AgentModule {
             }
             try {
                 await ctx.inTx(async (txCtx) => {
-                    await this.#assertUserControlledAgent(txCtx, agentId);
+                    if (managedByParent === undefined) {
+                        await this.#assertUserControlledAgent(txCtx, agentId);
+                    } else {
+                        await this.#assertManagedAgentForParent(txCtx, agentId, managedByParent);
+                    }
+                    if (expectedRunId !== undefined) {
+                        const activeRunId = await this.#activeRunId(txCtx, agentId);
+                        if (activeRunId !== expectedRunId) {
+                            throw new ApiError(
+                                409,
+                                "conflict",
+                                "The run to redirect is no longer active.",
+                            );
+                        }
+                    }
                     await this.#history.queuePending(txCtx, pending);
                     if (delivery === "steer") {
                         await agents.steer(txCtx, agentId, { role: "user", content }, options);
@@ -5804,6 +5952,11 @@ export class ApiModule implements AgentModule {
         if ((await agents.config(ctx, agentId)) === undefined) {
             throw notFound("The agent was not found.");
         }
+        const ownerConfig = await agents.config(ctx, agentId);
+        const parentCanIntervene =
+            ownerConfig !== undefined &&
+            ((await agents.parentOf(ctx, agentId)) === null ||
+                this.#subtasks?.isSubtask(ownerConfig) === true);
         const children = await agents.childOf(ctx, agentId);
         return {
             subagents: await Promise.all(
@@ -5812,8 +5965,15 @@ export class ApiModule implements AgentModule {
                         this.#requireAgentResource(ctx, childId),
                         this.#usage.readAgent(ctx, childId),
                     ]);
+                    const childConfig = await agents.config(ctx, childId);
                     return {
                         ...agent,
+                        ...(parentCanIntervene &&
+                        childConfig !== undefined &&
+                        agentArchivedAt(childConfig) === null &&
+                        (agent.status !== "idle" || this.#hasResumableOperatorMode(childConfig))
+                            ? { canIntervene: true }
+                            : {}),
                         totalTokens: usage.inferenceCount === 0 ? null : usage.totalTokens,
                     };
                 }),
@@ -6030,6 +6190,59 @@ export class ApiModule implements AgentModule {
             current = parent;
         }
         throw new Error("The agent ancestry exceeds the supported depth.");
+    }
+
+    async #assertManagedAgentForParent(
+        ctx: Context,
+        agentId: string,
+        parentAgentId: string,
+    ): Promise<void> {
+        await this.#assertUserControlledAgent(ctx, parentAgentId);
+        const agents = this.#agentSystem();
+        const target = await agents.config(ctx, agentId);
+        if (target === undefined) throw notFound("The agent was not found.");
+        if ((await agents.parentOf(ctx, agentId)) !== parentAgentId) {
+            throw new ApiError(
+                403,
+                "forbidden",
+                "Operator controls are limited to direct child agents.",
+            );
+        }
+        if (agentArchivedAt(target) !== null) {
+            throw new ApiError(409, "conflict", "The child agent is archived.");
+        }
+    }
+
+    async #operatorInterventionMode(
+        ctx: Context,
+        agentId: string,
+    ): Promise<NonNullable<Static<typeof messageSendBodySchema>["mode"]>> {
+        const agents = this.#agentSystem();
+        const config = await agents.config(ctx, agentId);
+        if (config === undefined) throw notFound("The agent was not found.");
+        for (const mode of [config.metadata?.["lastMode"], config.metadata?.["initialMode"]]) {
+            if (Value.Check(messageModeSchema, mode) && this.#modeIsInCatalog(mode)) {
+                return mode as NonNullable<Static<typeof messageSendBodySchema>["mode"]>;
+            }
+        }
+        throw new ApiError(409, "conflict", "The agent has no resumable model selection.");
+    }
+
+    #hasResumableOperatorMode(config: AgentConfig): boolean {
+        return [config.metadata?.["lastMode"], config.metadata?.["initialMode"]].some(
+            (mode) => Value.Check(messageModeSchema, mode) && this.#modeIsInCatalog(mode),
+        );
+    }
+
+    #modeIsInCatalog(mode: MessageMode): boolean {
+        return this.#config.models.some(
+            (model) =>
+                model.providerId === mode.providerId &&
+                model.id === mode.modelId &&
+                model.effortLevels.some((effort) => effort === mode.effort) &&
+                (mode.serviceTier === null ||
+                    model.serviceTiers?.some((tier) => tier === mode.serviceTier)),
+        );
     }
 
     async #assertUserControlledAgent(
@@ -12116,4 +12329,12 @@ function storyApiError(error: unknown): unknown {
     if (error instanceof ArtifactTooLargeError)
         return new ApiError(413, "too_large", error.message);
     return error;
+}
+
+/** Stable per-child notice identity, distinct from the caller's message ID. */
+function operatorNoticeId(agentId: string, interventionId: string): string {
+    return `${OPERATOR_NOTICE_ID_PREFIX}${createHash("sha256")
+        .update(`${agentId}:${interventionId}`)
+        .digest("hex")
+        .slice(0, 23)}`;
 }

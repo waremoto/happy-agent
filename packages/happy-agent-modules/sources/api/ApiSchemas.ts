@@ -272,6 +272,28 @@ export const abortBodySchema = Type.Object(
     { additionalProperties: false },
 );
 
+/** Operator-only message for a managed agent, scoped to its direct visible coordinator. */
+export const operatorMessageBodySchema = Type.Object(
+    {
+        parentAgentId: apiIdSchema,
+        id: apiIdSchema,
+        text: Type.String({ minLength: 1, maxLength: 1_000_000 }),
+        delivery: Type.Optional(Type.Union([Type.Literal("queue"), Type.Literal("redirect")])),
+        expectedRunId: Type.Optional(apiIdSchema),
+    },
+    { additionalProperties: false },
+);
+
+/** Operator-only stop for a managed agent, scoped to its direct visible coordinator. */
+export const operatorStopBodySchema = Type.Object(
+    {
+        parentAgentId: apiIdSchema,
+        id: apiIdSchema,
+        expectedRunId: apiIdSchema,
+    },
+    { additionalProperties: false },
+);
+
 export const questionAnswerBodySchema = Type.Object(
     {
         answers: Type.Record(

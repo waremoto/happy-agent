@@ -5790,8 +5790,10 @@ agent object copied through project, workspace, bot, activity, event, or desktop
 
 Agent Base ancestry and user visibility are separate facts. An agent with `parentAgentId` is
 managed by another agent. Ordinarily that makes it a hidden **subagent**: it has no place in a
-project or workspace list, no mutable draft, no archival, and cannot be sent messages by the user.
-It remains readable through `GET`, activity, and events.
+project or workspace list, no mutable draft, and no archival through ordinary user routes. It
+remains readable through `GET`, activity, and events. A user who can control the child's direct,
+user-visible coordinator may intervene through the operator routes below. This does not make the
+child a user-visible root or change its ordinary messaging permissions.
 
 The ordinary agent creation API creates only parentless, user-controlled roots. Parent-managed
 delegation is created by the agent tools: ordinary hidden subagents or user-interactive subtasks.
@@ -5835,7 +5837,11 @@ the fields are optional on the wire so clients remain compatible with older prot
 When omitted, clients may use the old behavior as a fallback: `parentAgentId === null` was visible
 and sendable, while a non-null parent was hidden and not sendable. `send`, `reorder`, `archive`,
 `unarchive`, `read`, and `PUT draft` on any non-subtask agent managed by another agent answer
-`409`.
+`409`. Operator message and stop routes are a separately scoped exception for a direct child of a
+user-controlled root or subtask. They require the `X-Orkest-Intervention: 1` header and the matching
+`parentAgentId` in the request body. Archived children cannot be resumed or stopped through these
+routes. Activity rows for eligible direct children may include `canIntervene: true`; older daemons
+omit it and remain read-only to clients.
 
 Agents accept the optional `mutationId` from the basics — except `send`, whose message is
 named by the client-supplied `id` instead — and carry a `version` like every
@@ -8302,6 +8308,51 @@ events, and the transcript contain only the secret ID.
 Questions have their own events (`question.created`, `question.updated`) so watching clients
 show and clear the prompt in real time; aborting the run cancels an open question.
 
+### `POST /v0/agents/:agentId/operator-messages`
+
+Allows the person who controls a user-visible root or subtask to send a follow-up to one of its
+direct children, including an ordinary hidden subagent. The daemon checks that `parentAgentId` is
+the target's actual direct parent and is itself user-controlled. Dashboard callers must also check
+the signed-in person's ownership of that root before proxying the request. Both the child and its
+coordinator receive a durable user message. The parent notice has a stable ID derived from the
+child ID and operator request `id`, so a retry completes a notice missed after the child accepted
+the message without creating duplicate turns. The child uses its own last or initial mode. If none
+is available, the request answers `409`.
+
+The `X-Orkest-Intervention: 1` header is required. The request body is:
+
+```json
+{
+    "parentAgentId": "parentagentid",
+    "id": "uniqueoperatorrequestid",
+    "text": "Also check the tests directory.",
+    "delivery": "queue",
+    "expectedRunId": "optionalactivechildrun"
+}
+```
+
+`delivery` defaults to `queue`; it asks the child to handle the follow-up after current work.
+`redirect` uses steering and requires `expectedRunId` to match the currently running child, or the
+request answers `409` without changing either conversation. Every accepted operator message queues
+a notice in the coordinator's chat that names the child and repeats the instruction. The response
+is `202` with the child message, parent notice, both agent IDs, and the event cursor.
+
+### `POST /v0/agents/:agentId/operator-stop`
+
+Stops one run on a direct child of the named user-visible coordinator and queues a notice in the
+coordinator chat. It requires `X-Orkest-Intervention: 1` and this body:
+
+```json
+{
+    "parentAgentId": "parentagentid",
+    "id": "uniqueoperatorrequestid",
+    "expectedRunId": "activechildrunid"
+}
+```
+
+The run ID must match the child's active run. Repeating an already-completed stop is harmless and
+reuses the same parent notice message ID. A stale ID while another run is active answers `409`.
+
 ### `POST /v0/agents/:agentId/abort`
 
 Stops the current run, every current descendant run, and every background process owned by the
@@ -8630,7 +8681,10 @@ Response — `200`:
   finished and archived ones; their `status` tells which are still running. This includes
   subtasks, distinguished by `subtask: true`. Unlike an agent's `subtasks` tree, this activity list
   also includes ordinary hidden subagents and finished or archived children. Each child carries
-  `totalTokens` from its own recorded usage, or `null` when none has been recorded.
+  `totalTokens` from its own recorded usage, or `null` when none has been recorded. An active
+  direct child may also carry `canIntervene: true` when this activity belongs to a user-controlled
+  root or subtask. This optional field lets Orkest expose message and stop controls; it does not
+  grant authority by itself, and the operator routes still check the direct parent and header.
 - `processes` — full process objects, including exited ones.
 
 `404` when no such agent exists. On a subagent the endpoint works normally — subagents can

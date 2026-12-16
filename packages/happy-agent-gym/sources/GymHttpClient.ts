@@ -42,6 +42,7 @@ export class GymHttpClient {
         method: string,
         path: string,
         body?: unknown,
+        extraHeaders: Readonly<Record<string, string>> = {},
     ): Promise<GymHttpResponse<Body>> {
         const payload = body === undefined ? undefined : Buffer.from(JSON.stringify(body), "utf8");
         return await new Promise<GymHttpResponse<Body>>((resolve, reject) => {
@@ -50,6 +51,7 @@ export class GymHttpClient {
                     headers: {
                         accept: "application/json",
                         authorization: `Bearer ${this.token}`,
+                        ...extraHeaders,
                         ...(payload === undefined
                             ? {}
                             : {
@@ -91,8 +93,12 @@ export class GymHttpClient {
         return await this.request<Body>("GET", path);
     }
 
-    async post<Body = unknown>(path: string, body?: unknown): Promise<GymHttpResponse<Body>> {
-        return await this.request<Body>("POST", path, body ?? {});
+    async post<Body = unknown>(
+        path: string,
+        body?: unknown,
+        extraHeaders: Readonly<Record<string, string>> = {},
+    ): Promise<GymHttpResponse<Body>> {
+        return await this.request<Body>("POST", path, body ?? {}, extraHeaders);
     }
 
     async put<Body = unknown>(path: string, body?: unknown): Promise<GymHttpResponse<Body>> {

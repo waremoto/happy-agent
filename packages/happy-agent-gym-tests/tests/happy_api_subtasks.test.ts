@@ -12,10 +12,26 @@ afterEach(async () => {
 
 async function harness() {
     const commands = new Map<string, { callId: string; turn: GymTurn }>();
+    let blockedSessionId: string | undefined;
+    const releaseBlockedCalls: (() => void)[] = [];
+    let markBlocked: (() => void) | undefined;
+    const blockedStarted = new Promise<void>((resolve) => {
+        markBlocked = resolve;
+    });
     const gym = await createAgentGym({
         files: { "marker.txt": "a workspace fixture\n", "second/marker.txt": "another project\n" },
         timeoutMs: 20_000,
-        inference: (request) => {
+        inference: async (request) => {
+            if (request.sessionId === blockedSessionId) {
+                markBlocked?.();
+                return await new Promise<GymTurn>((resolve) => {
+                    releaseBlockedCalls.push(() =>
+                        resolve({
+                            content: [{ type: "text", text: "Stopped task resumed test harness." }],
+                        }),
+                    );
+                });
+            }
             const command = commands.get(request.sessionId);
             if (
                 command !== undefined &&
@@ -88,7 +104,20 @@ async function harness() {
         expect(agent).toBeDefined();
         return agent!;
     }
-    return { gym, bot, call, create, commands };
+    return {
+        gym,
+        bot,
+        call,
+        create,
+        commands,
+        blockSession(sessionId: string | undefined) {
+            blockedSessionId = sessionId;
+        },
+        blockedStarted,
+        releaseBlocked() {
+            for (const release of releaseBlockedCalls) release();
+        },
+    };
 }
 
 describe("user-interactive subtasks", () => {
@@ -421,6 +450,11 @@ describe("user-interactive subtasks", () => {
             "task workspace readiness",
         );
         const internal = await create(task.id, "Independent child");
+        expect(
+            (await gym.client.getAgentActivity(task.id)).subagents.find(
+                (child) => child.id === internal.id,
+            ),
+        ).toMatchObject({ canIntervene: true, subtask: true });
         const other = (await gym.client.createBot({ name: "Other coordinator" })).bot;
         for (const actorId of [gym.defaultSessionId, other.agent.id, task.id]) {
             expect(
@@ -449,6 +483,11 @@ describe("user-interactive subtasks", () => {
         ).toContain("Archived subtask");
         const archived = (await gym.client.getAgent(task.id)).agent;
         expect(archived).toMatchObject({ canSendMessages: false, archivedAt: expect.any(Number) });
+        expect(
+            (await gym.client.getAgentActivity(bot.agent.id)).subagents.find(
+                (child) => child.id === task.id,
+            ),
+        ).not.toHaveProperty("canIntervene");
         expect((await gym.client.getAgent(bot.agent.id)).agent.subtasks).toEqual([]);
         expect((await gym.client.getAgent(internal.id)).agent.archivedAt).toBeNull();
         const archivedWorkspace = (await gym.client.getWorkspace(task.workspaceId)).workspace;
@@ -639,7 +678,8 @@ describe("user-interactive subtasks", () => {
     }, 60_000);
 
     it("limits depth to two while allowing three siblings and rejecting ordinary-agent creation", async () => {
-        const { gym, bot, create, call } = await harness();
+        const { gym, bot, create, call, blockSession, blockedStarted, releaseBlocked } =
+            await harness();
         const main = await create(bot.agent.id, "Main task");
         const children = [];
         for (const title of ["Build app", "Deploy server", "Deploy app"])
@@ -680,10 +720,150 @@ describe("user-interactive subtasks", () => {
             subtask: false,
             userVisible: false,
             canSendMessages: false,
+            canIntervene: true,
         });
         await expect(
             gym.send("Hidden stays hidden", { sessionId: hidden.id }),
         ).rejects.toMatchObject({ status: 409 });
+        const intervention = {
+            parentAgentId: bot.agent.id,
+            id: "opmsg001",
+            text: "Also check the tests directory.",
+            delivery: "queue",
+        } as const;
+        const hiddenControl = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            intervention,
+        );
+        expect(hiddenControl.status).toBe(403);
+        const queued = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            intervention,
+            { "x-orkest-intervention": "1" },
+        );
+        expect(queued.status).toBe(202);
+        expect(queued.body).toMatchObject({
+            childAgentId: hidden.id,
+            parentAgentId: bot.agent.id,
+            delivery: "queue",
+        });
+        const retried = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            intervention,
+            { "x-orkest-intervention": "1" },
+        );
+        expect(retried.status).toBe(202);
+        const childHistory = await gym.raw.get(`/v0/agents/${hidden.id}/messages`);
+        expect(JSON.stringify(childHistory.body)).toContain(intervention.text);
+        const queuedNotice = (queued.body as { parentNotice: { id: string } }).parentNotice;
+        expect(JSON.stringify(queuedNotice)).toContain(
+            `The user sent a follow-up to child agent ${hidden.id}`,
+        );
+        expect(JSON.stringify(queuedNotice)).toContain(intervention.text);
+        expect((retried.body as { parentNotice: { id: string } }).parentNotice.id).toBe(
+            queuedNotice.id,
+        );
+        const staleRedirect = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            {
+                ...intervention,
+                id: "opmsg002",
+                delivery: "redirect",
+                expectedRunId: "stalerunid",
+            },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(staleRedirect.status).toBe(409);
+        const unrelatedParent = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            { ...intervention, id: "opmsg003", parentAgentId: gym.defaultSessionId },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(unrelatedParent.status).toBe(403);
+        blockSession(hidden.id);
+        const activeInstruction = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            {
+                parentAgentId: bot.agent.id,
+                id: "opmsg004",
+                text: "Start this long-running check.",
+                delivery: "queue",
+            },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(activeInstruction.status).toBe(202);
+        await blockedStarted;
+        const runningHistory = await gym.raw.get<{
+            runs?: { id: string; status: string }[];
+        }>(`/v0/agents/${hidden.id}/messages`);
+        const activeRunId = runningHistory.body.runs?.find((run) => run.status === "running")?.id;
+        expect(activeRunId).toBeDefined();
+        const redirectId = "opmsg005";
+        const redirected = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            {
+                parentAgentId: bot.agent.id,
+                id: redirectId,
+                text: "Redirect the work and include the test directory.",
+                delivery: "redirect",
+                expectedRunId: activeRunId,
+            },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(redirected.status).toBe(202);
+        releaseBlocked();
+        const redirectedRun = await gym.waitUntil(async () => {
+            const history = await gym.raw.get<{
+                runs?: { id: string; status: string }[];
+            }>(`/v0/agents/${hidden.id}/messages`);
+            return history.body.runs?.find(
+                (run) => run.status === "running" && run.id !== activeRunId,
+            );
+        }, "the redirected child run");
+        const retriedRedirect = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-messages`,
+            {
+                parentAgentId: bot.agent.id,
+                id: redirectId,
+                text: "Redirect the work and include the test directory.",
+                delivery: "redirect",
+                expectedRunId: activeRunId,
+            },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(retriedRedirect.status).toBe(202);
+        expect((retriedRedirect.body as { parentNotice: { id: string } }).parentNotice.id).toBe(
+            (redirected.body as { parentNotice: { id: string } }).parentNotice.id,
+        );
+        const stopRequest = {
+            parentAgentId: bot.agent.id,
+            id: "opstop001",
+            expectedRunId: redirectedRun.id,
+        };
+        const stopped = await gym.raw.post(`/v0/agents/${hidden.id}/operator-stop`, stopRequest, {
+            "x-orkest-intervention": "1",
+        });
+        expect(stopped.status).toBe(202);
+        const repeatedStop = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-stop`,
+            stopRequest,
+            { "x-orkest-intervention": "1" },
+        );
+        expect(repeatedStop.status).toBe(202);
+        releaseBlocked();
+        blockSession(undefined);
+        expect(JSON.stringify((stopped.body as { parentNotice: unknown }).parentNotice)).toContain(
+            `The user stopped child agent ${hidden.id} at run ${redirectedRun.id}`,
+        );
+        expect((repeatedStop.body as { parentNotice: { id: string } }).parentNotice.id).toBe(
+            (stopped.body as { parentNotice: { id: string } }).parentNotice.id,
+        );
+        const staleStop = await gym.raw.post(
+            `/v0/agents/${hidden.id}/operator-stop`,
+            { ...stopRequest, id: "opstop002", expectedRunId: "stalerunid" },
+            { "x-orkest-intervention": "1" },
+        );
+        expect(staleStop.status).toBe(409);
         expect((await call(hidden.id, "create_subtask", request, bot.agent.id)).text).toContain(
             "Only a bot, a task, or another subtask",
         );
