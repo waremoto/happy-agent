@@ -4907,7 +4907,7 @@ export class ApiModule implements AgentModule {
                         id: body.id,
                         text: body.text,
                         mode: childMode,
-                        delivery: delivery === "redirect" ? "steer" : "queue",
+                        delivery: "queue",
                     },
                     body.parentAgentId,
                     delivery === "redirect" ? body.expectedRunId : undefined,
@@ -5675,6 +5675,10 @@ export class ApiModule implements AgentModule {
                             );
                         }
                     }
+                    // An operator redirect must cancel a streaming provider, even if it
+                    // never calls a steerable tool. Register cancellation before activation
+                    // of the queued replacement on this same commit. Only target this child.
+                    if (expectedRunId !== undefined) await agents.abort(txCtx, agentId);
                     await this.#history.queuePending(txCtx, pending);
                     if (delivery === "steer") {
                         await agents.steer(txCtx, agentId, { role: "user", content }, options);

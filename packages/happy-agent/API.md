@@ -8352,8 +8352,11 @@ The `X-Orkest-Intervention: 1` header is required. The request body is:
 ```
 
 `delivery` defaults to `queue`; it asks the child to handle the follow-up after current work.
-`redirect` uses steering and requires `expectedRunId` to match the currently running child, or the
-request answers `409` without changing either conversation. Every accepted operator message queues
+`redirect` requires `expectedRunId` to match the currently running child, or the
+request answers `409` without changing either conversation. On commit it signals cancellation of
+that child's current generation before activating the replacement as a queued user turn on the
+same child. Previously queued input remains queued. Cancellation cannot undo completed actions.
+A retry with the same message ID does not cancel the replacement. Every accepted operator message queues
 a notice in the coordinator's chat that names the child and repeats the instruction. The response
 is `202` with the child message, parent notice, both agent IDs, and the event cursor.
 

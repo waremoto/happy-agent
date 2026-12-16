@@ -667,10 +667,35 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
             { kind: "ticket", projectId: PROJECT, path: null, repoPath: repo },
             { projectId: PROJECT, workLabel: "SYN-7", title: "SYN-7: Review", brief: "Review" },
         );
-        const { runtime } = await happy(father.url, "http://127.0.0.1:9", [
-            textTurn("Ready"),
-            textTurn("Acknowledged"),
-            textTurn("Done"),
+        let cancelled = 0;
+        const releases: (() => void)[] = [];
+        cleanups.push(async () => {
+            for (const release of releases) release();
+        });
+        const blocked: ScriptedTurn = async function* (ctx) {
+            await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, 150000);
+                releases.push(() => {
+                    clearTimeout(timer);
+                    resolve();
+                });
+                ctx.lifetime?.addEventListener(
+                    "abort",
+                    () => {
+                        clearTimeout(timer);
+                        cancelled++;
+                        resolve();
+                    },
+                    { once: true },
+                );
+            });
+            yield* textTurn("Original");
+        };
+        const { runtime, provider } = await happy(father.url, "http://127.0.0.1:9", [
+            blocked,
+            blocked,
+            textTurn("Replacement"),
+            textTurn("Noted"),
             textTurn("Noted"),
         ]);
         await openTask(runtime, father);
@@ -705,7 +730,50 @@ describe("Orkest project session tools on Happy (GHO-196.2.2)", () => {
         expect(await runtime.system.childOf(dbCtx(runtime), parent)).toEqual([result.childAgentId]);
         const child = await runtime.system.config(dbCtx(runtime), result.childAgentId);
         expect(child?.metadata?.["lastMode"]).toMatchObject({ permissionMode: "read_only" });
-    });
+        await expect.poll(() => requests(provider).length, { timeout: 90000 }).toBe(2);
+        const childId = result.childAgentId;
+        const run = await runtime.modules.history.runningRun(dbCtx(runtime), childId);
+        expect(run).toBeDefined();
+        const redirect = (expectedRunId: string) =>
+            fetch(`http://127.0.0.1:${address.port}/v0/agents/${childId}/operator-messages`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${runtime.api.token()}`,
+                    "X-Orkest-Intervention": "1",
+                },
+                body: JSON.stringify({
+                    id: "redirect123",
+                    text: "Replacement only",
+                    delivery: "redirect",
+                    parentAgentId: parent,
+                    expectedRunId,
+                }),
+            });
+        expect((await redirect("stale123")).status).toBe(409);
+        expect(cancelled).toBe(0);
+        expect((await redirect(run!.id)).status).toBe(202);
+        await expect.poll(() => cancelled, { timeout: 10000 }).toBe(1);
+        await expect
+            .poll(
+                () =>
+                    requests(provider).some(({ context }) =>
+                        context.messages.some(
+                            (message) =>
+                                message.role === "user" &&
+                                message.content.some(
+                                    (part) =>
+                                        part.type === "text" && part.text === "Replacement only",
+                                ),
+                        ),
+                    ),
+                { timeout: 60000 },
+            )
+            .toBe(true);
+        expect((await redirect(run!.id)).status).toBe(202);
+        expect(cancelled).toBe(1);
+        for (const release of releases) release();
+    }, 180_000);
 
     it("starts a ticket session of a project in its repository and tells its agent the work item", async () => {
         const repo = await mkdtemp(join(inject("orkestFixtureRoot"), "repo-"));
