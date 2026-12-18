@@ -18,6 +18,10 @@ import { denyExportedBotUserTool } from "../../sources/exportedBots/tools/deny_e
 import { removeExportedBotTool } from "../../sources/exportedBots/tools/remove_exported_bot.js";
 import { createMcpConfigurationTools } from "../../sources/mcp/createMcpConfigurationTools.js";
 import { OrkestModule } from "../../sources/orkest/index.js";
+import {
+    ATTENDED_ONLY_HIDDEN_TOOLS,
+    attendedToolScope,
+} from "../../sources/orkest/impl/attendedToolScope.js";
 import { attachSecretTool } from "../../sources/secrets/tools/attach_secret.js";
 import { createSecretTool } from "../../sources/secrets/tools/create_secret.js";
 import { detachSecretTool } from "../../sources/secrets/tools/detach_secret.js";
@@ -153,5 +157,51 @@ describe("attended-only tool scope", () => {
         queries.length = 0;
         await run(false, undefined);
         expect(queries[0]?.["sourceKind"]).toBeUndefined();
+    });
+});
+
+const named = (name: string) => ({ name }) as unknown as AnyAgentTool;
+
+describe("attended-only tool scope: projects, repo import, workspaces, subtasks and peers", () => {
+    // 2026-12-18: the openworld Project chat's prompt still offered these. Orkest admits projects, repos, workspaces and
+    // helpers itself; an attended chat never creates them, and never messages other agents behind the person.
+    const hidden = [
+        // the installation-wide secret catalog (already hidden)
+        "create_secret",
+        "update_secret",
+        // projects and repo import
+        "create_project",
+        "clone_project",
+        "set_project_avatar",
+        // workspaces
+        "create_workspace",
+        "create_child_workspace",
+        "rename_workspace",
+        "archive_workspace",
+        // subtasks (Orkest's own delegation goes through the collaboration module)
+        "create_subtask",
+        "archive_subtask",
+        "switch_subtask_model",
+        // cross-agent messaging
+        "configure_peer_messaging",
+        "set_peer_connection",
+        "remove_peer_connection",
+        "send_peer_agent_message",
+    ];
+
+    it("hides project, repo import, workspace, subtask and peer-messaging writes, with the secrets", () => {
+        for (const name of hidden) expect(ATTENDED_ONLY_HIDDEN_TOOLS.has(name), name).toBe(true);
+    });
+
+    it("keeps reads that stay inside the conversation", () => {
+        const kept = [
+            "list_projects",
+            "list_workspaces",
+            "get_workspace",
+            "check_peer_connection",
+            "read_doc",
+        ];
+        const scoped = attendedToolScope([...hidden, ...kept].map(named)).map((t) => t.name);
+        expect(scoped).toEqual(kept);
     });
 });

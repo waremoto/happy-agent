@@ -32,6 +32,23 @@ export const ATTENDED_ONLY_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
     "create_calendar_event",
     "update_calendar_event",
     "delete_calendar_event",
+    // 2026-12-18: projects, repo import, workspaces and subtasks are admitted by Orkest, never created from a chat.
+    // Orkest's own delegation goes through the collaboration module, not subtasks.
+    "create_project",
+    "clone_project",
+    "set_project_avatar",
+    "create_workspace",
+    "create_child_workspace",
+    "rename_workspace",
+    "archive_workspace",
+    "create_subtask",
+    "archive_subtask",
+    "switch_subtask_model",
+    // cross-agent messaging: a chat never messages or wires other agents behind the person (reads stay)
+    "configure_peer_messaging",
+    "set_peer_connection",
+    "remove_peer_connection",
+    "send_peer_agent_message",
 ]);
 
 /** The final tool list with every attended-only hidden tool removed. */
